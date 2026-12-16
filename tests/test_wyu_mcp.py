@@ -362,6 +362,8 @@ def test_create_http_client_handles_bracketed_ipv6_no_proxy(
     assert sanitize_no_proxy("localhost,127.0.0.1,[::1],[fd00::]/8,.local") == "localhost,127.0.0.1,.local"
 
     raw_no_proxy = "localhost,127.0.0.1,[::1],[fd00::]/8"
+    for _k in ("http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "ALL_PROXY"):
+        monkeypatch.delenv(_k, raising=False)
     monkeypatch.setenv("NO_PROXY", raw_no_proxy)
     monkeypatch.setenv("no_proxy", raw_no_proxy)
     monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")

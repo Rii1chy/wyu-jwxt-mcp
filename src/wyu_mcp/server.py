@@ -331,7 +331,7 @@ def _parse_hhmm(raw: str | None) -> int | None:
     if not raw or ":" not in raw:
         return None
     try:
-        hh, mm = raw.strip().split(":", 1)
+        hh, mm = raw.strip().split(":")[:2]
         return int(hh) * 60 + int(mm)
     except ValueError:
         return None
