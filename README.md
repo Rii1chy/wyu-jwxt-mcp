@@ -4,7 +4,7 @@
 > 本服务统一采用两步对话式验证码登录（`start_login` → `complete_login`）。如果你在首次登录时直接把教务密码发到聊天框里，**密码会留存在聊天记录与模型上下文中**。
 > **强烈建议**：首次使用前优先通过**环境变量**（`WYU_USERNAME` / `WYU_PASSWORD`）或手动在 `~/.wyu-jwxt/.env`（权限 `0600`）中预置学号密码；仅在不方便配置环境时才通过对话传入作为兜底。凭据保存后，后续重登只需在对话中回复 **4 位图形验证码**，密码不再经过聊天。
 
-面向 **Antigravity**、**Muse** 及其他标准 MCP 客户端的五邑大学教务管理系统（`https://jxgl.wyu.edu.cn/`）MCP 服务，支持**课表 / 课程成绩 / 体测成绩 / 考试安排 / 学籍卡片 / 请假记录查询**、**会话保活**，以及**可选的请假申请提交**功能。
+面向 **豆包工作版**、**Antigravity**、**Muse** 及其他标准 MCP 客户端的五邑大学教务管理系统（`https://jxgl.wyu.edu.cn/`）MCP 服务，支持**课表 / 课程成绩 / 体测成绩 / 考试安排 / 学籍卡片 / 请假记录查询**、**会话保活**，以及**可选的请假申请提交**功能。
 
 ---
 
@@ -31,7 +31,35 @@
 
 ---
 
-## 安装
+## 一键安装
+
+无需手动安装 Python 或 Git，提供三种方式按需选择：
+
+### 方式 1：发给豆包工作版 / AI 助手“一句话自动安装”（推荐）
+
+将下面这段指令直接复制发给 **豆包工作版（本地电脑模式）**、**Antigravity**、**Claude Code** 或 **Cursor**，AI 会自动读取 [`INSTALL.md`](./INSTALL.md) 完成安装、自检并把配置填法发给你：
+
+```text
+请帮我安装五邑大学教务系统 MCP（wyu-jwxt-mcp）：
+读取 https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/INSTALL.md 并严格按其中步骤在当前电脑完成安装与自检，完成后把配置豆包工作版「连接器」所需的命令路径和步骤发给我。
+```
+
+### 方式 2：终端一行命令一键安装
+
+自动检测/安装 `uv`、托管 Python `>= 3.11`、全局安装 `wyu-mcp` 并自动打印客户端配置：
+
+- **Windows（PowerShell）**：
+  ```powershell
+  irm https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/install.ps1 | iex
+  ```
+- **macOS / Linux**：
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/install.sh | bash
+  ```
+
+> **国内网络提示**：脚本在默认源失败时会自动切换清华 PyPI 镜像重试；也可主动指定 `WYU_USE_CN_MIRROR=1`（Windows：`$env:WYU_USE_CN_MIRROR="1"; ...`）加速依赖下载。更新到最新版只需重新运行同一条命令即可。
+
+### 方式 3：开发者源码安装
 
 依赖 Python `>= 3.11`，推荐使用 `uv`：
 
@@ -78,9 +106,32 @@ WYU_PASSWORD="你的教务系统密码"
 
 ## 接入 MCP 客户端
 
-### 1. 本地客户端（Antigravity / Claude Desktop / Cursor 等 `stdio` 模式）
+### 1. 豆包工作版（本地 `STDIO` 连接器）
 
-在客户端的 MCP 配置文件中加入以下条目（将 `/path/to/college_system` 替换为你本机的实际项目路径）：
+1. 先通过上方**一键安装**完成安装，记下脚本输出的 `WYU_MCP_BIN` 绝对路径（例如 Windows 为 `C:\Users\<用户名>\.local\bin\wyu-mcp.exe`，macOS 为 `/Users/<用户名>/.local/bin/wyu-mcp`）。
+2. 打开豆包工作版桌面端，进入左侧 **「插件·技能·伙伴」→「连接器」→「新建自定义连接器」**：
+   - **服务器名称**：`wyu-jwxt`
+   - **传输类型**：`STDIO`
+   - **命令（Command）**：填入上面输出的 `WYU_MCP_BIN` 绝对路径
+   - **参数（Args）**：留空
+3. 点击 **「保存」**，看到 `start_login`、`get_schedule`、`get_grades` 等工具即接入成功。
+
+### 2. 本地客户端（Antigravity / Claude Desktop / Cursor 等 `stdio` 模式）
+
+**使用一键安装后**（推荐，直接填写安装脚本输出的绝对路径或 `wyu-mcp`）：
+
+```json
+{
+  "mcpServers": {
+    "wyu-jwxt": {
+      "command": "wyu-mcp",
+      "args": []
+    }
+  }
+}
+```
+
+**如果是源码克隆开发运行**（将 `/path/to/college_system` 替换为你本机的实际项目路径）：
 
 ```json
 {
@@ -96,7 +147,7 @@ WYU_PASSWORD="你的教务系统密码"
 }
 ```
 
-### 2. 远程接入（如手机端 Muse / 远程 Linux 服务器 `streamable-http` 模式）
+### 3. 远程接入（如手机端 Muse / 远程 Linux 服务器 `streamable-http` 模式）
 
 HTTP 模式支持 Bearer Token 鉴权（环境变量 `WYU_HTTP_TOKEN`）。**默认仅绑定 `127.0.0.1`；如果绑定非本地地址（如 `0.0.0.0`）且未设置 `WYU_HTTP_TOKEN`，服务将直接拒绝启动。**
 
@@ -141,8 +192,8 @@ Authorization: Bearer <你的 WYU_HTTP_TOKEN>
 
 ## 卸载与彻底清理数据
 
-1. 在你的 MCP 客户端配置中移除 `wyu-jwxt` 条目并重启客户端。
-2. 删除本地运行时数据目录（包含 `.session.json`、`.cache.db` 和可选的 `.env`）：
+1. 在你的 MCP 客户端（如豆包工作版连接器或 JSON 配置）中移除 `wyu-jwxt` 条目并重启客户端。
+2. 如通过一键安装脚本安装，执行 `uv tool uninstall wyu-jwxt-mcp` 卸载全局命令；如通过源码安装，直接删除项目源码目录。
+3. 删除本地运行时数据目录（包含 `.session.json`、`.cache.db` 和可选的 `.env`）：
    - **Linux / macOS**：`rm -rf ~/.wyu-jwxt`
    - **Windows PowerShell**：`Remove-Item -Recurse -Force "$HOME\.wyu-jwxt"`
-3. 删除项目源码目录即可彻底清理。
