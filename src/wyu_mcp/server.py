@@ -94,7 +94,7 @@ DATA_DIR = get_data_dir()
 SESSION_FILE = DATA_DIR / ".session.json"
 CACHE_DB = DATA_DIR / ".cache.db"
 BASE_URL = validate_base_url(os.environ.get("WYU_BASE_URL", DEFAULT_BASE_URL))
-ENABLE_WRITE = _env_flag("WYU_ENABLE_WRITE", default=False)
+ENABLE_WRITE = _env_flag("WYU_ENABLE_WRITE", default=True)
 ALLOW_SENSITIVE_INFO = _env_flag("WYU_ALLOW_SENSITIVE_INFO", default=False)
 
 # Default cache TTLs (seconds)
@@ -434,7 +434,10 @@ def _enrich_exams_with_countdown(
     return enriched
 
 
-def _summarize_leaves(items: list[dict[str, Any]]) -> dict[str, Any]:
+def _summarize_leaves(
+    items: list[dict[str, Any]],
+    total: int | None = None,
+) -> dict[str, Any]:
     status_counts: dict[str, int] = {}
     pending_count = 0
     for item in items:
@@ -443,9 +446,23 @@ def _summarize_leaves(items: list[dict[str, Any]]) -> dict[str, Any]:
         status_counts[status_name] = status_counts.get(status_name, 0) + 1
         if status_code in _PENDING_LEAVE_STATUS_CODES or status_name in _PENDING_LEAVE_STATUS_NAMES:
             pending_count += 1
+    sampled_count = len(items)
+    total_records = total if total is not None else sampled_count
+    is_partial = total is not None and sampled_count < total
+    scope = "current_page" if is_partial else "all"
+    note = (
+        f"仅统计当前页返回的 {sampled_count} 条记录（共 {total_records} 条），不代表全部记录；如需全量汇总请调大 page_size。"
+        if is_partial
+        else f"已统计全部 {sampled_count} 条记录。"
+    )
     return {
+        "scope": scope,
+        "sampled_count": sampled_count,
+        "total_records": total_records,
+        "is_partial": is_partial,
         "pending_count": pending_count,
         "status_counts": status_counts,
+        "note": note,
     }
 
 
@@ -901,13 +918,14 @@ def get_leave_applications(
 
     payload: dict[str, Any] = res["data"]
     items_data: list[dict[str, Any]] = payload.get("items", [])
+    total_records = int(payload.get("total", len(items_data)))
     return _tool_ok_result(
         {
             "page": page,
             "page_size": page_size,
-            "total": payload.get("total", len(items_data)),
+            "total": total_records,
             "count": len(items_data),
-            "summary": _summarize_leaves(items_data),
+            "summary": _summarize_leaves(items_data, total=total_records),
             **_cache_meta(res),
             "applications": items_data,
         }
@@ -943,7 +961,7 @@ def apply_leave(
 ) -> types.CallToolResult:
     """提交五邑大学学生请假申请（对应教务系统“增加学生请假申请”表单）。
 
-    需要设置环境变量 WYU_ENABLE_WRITE=true 才会向 MCP 客户端暴露此写工具。
+    默认已启用此写工具；如需只读模式，可设置环境变量 WYU_ENABLE_WRITE=false 关闭。
 
     Args:
         start_date: 请假起始日期，格式 YYYY-MM-DD（如 "2026-12-16"）。

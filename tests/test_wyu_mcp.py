@@ -762,15 +762,26 @@ def test_grade_diff_exam_countdown_and_leave_summary() -> None:
         (4, "upcoming"),
     ]
 
-    leave_summary = _summarize_leaves(
-        [
-            {"audit_status_code": "1", "audit_status": "未审核"},
-            {"audit_status_code": "2", "audit_status": "审核通过"},
-            {"audit_status_code": "2", "audit_status": "审核通过"},
-        ]
-    )
+    sample_leaves = [
+        {"audit_status_code": "1", "audit_status": "未审核"},
+        {"audit_status_code": "2", "audit_status": "审核通过"},
+        {"audit_status_code": "2", "audit_status": "审核通过"},
+    ]
+    leave_summary = _summarize_leaves(sample_leaves, total=3)
     assert leave_summary["pending_count"] == 1
     assert leave_summary["status_counts"] == {"未审核": 1, "审核通过": 2}
+    assert leave_summary["scope"] == "all"
+    assert leave_summary["is_partial"] is False
+    assert leave_summary["sampled_count"] == 3
+    assert leave_summary["total_records"] == 3
+
+    partial_summary = _summarize_leaves(sample_leaves, total=10)
+    assert partial_summary["pending_count"] == 1
+    assert partial_summary["scope"] == "current_page"
+    assert partial_summary["is_partial"] is True
+    assert partial_summary["sampled_count"] == 3
+    assert partial_summary["total_records"] == 10
+    assert "当前页" in partial_summary["note"]
 
 
 def test_mcp_tools_structured_output_and_is_error(

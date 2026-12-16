@@ -21,13 +21,13 @@
 - `get_fitness_scores` — 查询历年**体质健康测试成绩**（总分、等级、BMI、肺活量、50 米、立定跳远、坐位体前屈、耐力跑、力量项等），**严格过滤身份证号、手机号、家庭住址等隐私字段**
 - `get_exams` — 查询指定学期的考试时间与考场安排，自动计算**距今倒计时天数（`days_until`）与状态（`upcoming` / `today` / `finished`）**
 - `get_student_info` — 查询学籍卡片信息（**默认脱敏且本地缓存仅保存脱敏版本**）
-- `get_leave_applications` — 查询历史请假申请列表与审核状态，支持 `page_size < 10` 精确虚拟分页，并附带**待审核条数与各状态计数汇总（`summary`）**
+- `get_leave_applications` — 查询历史请假申请列表与审核状态，支持 `page_size < 10` 精确虚拟分页，并附带**待审核条数与各状态计数汇总（`summary`，自动标注 `scope` 与是否仅统计当前页）**
 - `search_leave_teachers` — 查询带队教师代码（申请“竞训”请假时使用）
 - `clear_cache` — 清空本地 SQLite 缓存
 
-### 可选开启（写操作）
+### 写操作（默认开启）
 - `apply_leave` — 提交学生请假申请（支持事假 / 病假 / 竞训及证明附件上传，内置防重复提交校验与超时自动核对）。
-  - **默认关闭**，需要在环境变量中显式设置 `WYU_ENABLE_WRITE=true` 才会向 MCP 客户端注册此工具。
+  - **默认开启**；如需只读模式，可在环境变量中设置 `WYU_ENABLE_WRITE=false` 关闭此工具注册。
 
 ---
 
@@ -102,8 +102,8 @@ HTTP 模式支持 Bearer Token 鉴权（环境变量 `WYU_HTTP_TOKEN`）。**默
 
 ```bash
 export WYU_HTTP_TOKEN="请替换为一串高强度随机密钥"
-# 如需允许远程提交请假再开启：
-# export WYU_ENABLE_WRITE="true"
+# 如需只读模式（禁用远程提交请假）可关闭：
+# export WYU_ENABLE_WRITE="false"
 
 uv run wyu-mcp --transport streamable-http --host 127.0.0.1 --port 8000
 ```
@@ -121,7 +121,7 @@ Authorization: Bearer <你的 WYU_HTTP_TOKEN>
 | --- | --- | --- |
 | `WYU_USERNAME` / `WYU_PASSWORD` | 空 | 预置教务系统学号/密码（推荐，避免首次登录密码进入聊天记录） |
 | `WYU_DATA_DIR` | `~/.wyu-jwxt` | 本地会话、缓存与 `.env` 数据目录 |
-| `WYU_ENABLE_WRITE` | `false` | 设为 `true` 才会注册写操作工具 `apply_leave` |
+| `WYU_ENABLE_WRITE` | `true` | 默认注册写操作工具 `apply_leave`；设为 `false` 可切换为只读模式 |
 | `WYU_ALLOW_SENSITIVE_INFO` | `false` | 设为 `true` 才允许 `get_student_info(include_sensitive=True)` 实时返回未脱敏字段 |
 | `WYU_TRUST_ENV` | `true` | 是否继承系统代理环境变量；启用时会自动清洗 `NO_PROXY` 中带方括号的 IPv6 条目（如 `[::1]`）并保留 `HTTP_PROXY`/`HTTPS_PROXY`；设为 `false` 可强制直连 |
 | `WYU_TERM_START_DATE` | 自动探测 | 可选覆盖学期第 1 周周一日期，支持单学期格式 `2026-08-31` 或多学期映射 `202601=2026-08-31,202602=2027-03-01` |
