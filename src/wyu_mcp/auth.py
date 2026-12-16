@@ -32,6 +32,14 @@ from .client import (
 
 DEFAULT_PENDING_LOGIN_TTL = 180  # 3 minutes
 _MAX_PENDING_LOGINS = 5
+_START_LOGIN_MAX_ATTEMPTS = 3  # 1 initial attempt + 2 retries
+_START_LOGIN_BACKOFFS = (0.3, 0.8)
+_START_LOGIN_RETRY_ERRORS = (
+    httpx.RemoteProtocolError,
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.ReadTimeout,
+)
 _PLACEHOLDER_USERNAMES = frozenset({"你的学号", "your_student_id"})
 _PLACEHOLDER_PASSWORDS = frozenset({"你的密码", "your_password"})
 
@@ -265,6 +273,20 @@ class PendingLoginManager:
             except OSError:
                 pass
 
+    def _clear_all_pending(self, store: dict[str, dict[str, Any]] | None = None) -> None:
+        """Delete all pending login records and any leftover temporary CAPTCHA images."""
+        current = store if store is not None else self._load_pending()
+        for entry in current.values():
+            self._delete_captcha_file(entry)
+        if self.data_dir.exists():
+            for cap_file in self.data_dir.glob(".captcha_*"):
+                try:
+                    if cap_file.is_file():
+                        cap_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._save_pending({})
+
     def _prune_expired(self, store: dict[str, dict[str, Any]], now: float) -> dict[str, dict[str, Any]]:
         active: dict[str, dict[str, Any]] = {}
         for login_id, entry in store.items():
@@ -289,27 +311,46 @@ class PendingLoginManager:
     def start_login(self) -> dict[str, Any]:
         """Initiate a pre-login session and fetch a fresh 4-char CAPTCHA image."""
         now = time.time()
-        store = self._prune_expired(self._load_pending(), now)
+        img_bytes = b""
+        cookies: dict[str, str] = {}
+        mime_type = "image/jpeg"
+        ext = "jpg"
 
-        try:
-            with create_http_client(
-                base_url=self.base_url,
-                timeout=20.0,
-                transport=self._transport,
-            ) as http:
-                http.get("/")
-                ts = str(int(now * 1000))
-                cap_resp = http.get("/yzm", params={"d": ts})
-                cap_resp.raise_for_status()
-                img_bytes = cap_resp.content
-                if not img_bytes:
-                    raise WyuJwxtError("教务系统返回了空的验证码图片，请稍后重试。")
-                cookies = _extract_cookie_dict(http.cookies)
-                mime_type, ext = _detect_image_mime_and_ext(
-                    cap_resp.headers.get("content-type"), img_bytes
-                )
-        except httpx.HTTPError as exc:
-            raise WyuJwxtError(f"获取教务系统验证码失败：{exc}") from exc
+        last_exc: Exception | None = None
+        for attempt in range(_START_LOGIN_MAX_ATTEMPTS):
+            try:
+                with create_http_client(
+                    base_url=self.base_url,
+                    timeout=20.0,
+                    transport=self._transport,
+                ) as http:
+                    http.get("/")
+                    ts = str(int(time.time() * 1000))
+                    cap_resp = http.get("/yzm", params={"d": ts})
+                    cap_resp.raise_for_status()
+                    img_bytes = cap_resp.content
+                    if not img_bytes:
+                        raise WyuJwxtError("教务系统返回了空的验证码图片，请稍后重试。")
+                    cookies = _extract_cookie_dict(http.cookies)
+                    mime_type, ext = _detect_image_mime_and_ext(
+                        cap_resp.headers.get("content-type"), img_bytes
+                    )
+                last_exc = None
+                break
+            except _START_LOGIN_RETRY_ERRORS as exc:
+                last_exc = exc
+                if attempt + 1 < _START_LOGIN_MAX_ATTEMPTS:
+                    time.sleep(_START_LOGIN_BACKOFFS[min(attempt, len(_START_LOGIN_BACKOFFS) - 1)])
+                    continue
+                raise WyuJwxtError(f"获取教务系统验证码失败（已重试 {_START_LOGIN_MAX_ATTEMPTS - 1} 次）：{exc}") from exc
+            except httpx.HTTPError as exc:
+                raise WyuJwxtError(f"获取教务系统验证码失败：{exc}") from exc
+
+        if last_exc is not None:
+            raise WyuJwxtError(f"获取教务系统验证码失败：{last_exc}") from last_exc
+
+        # Starting/refreshing login immediately clears any previous pending CAPTCHA files
+        self._clear_all_pending()
 
         login_id = secrets.token_urlsafe(12)
         captcha_path = self.data_dir / f".captcha_{login_id}.{ext}"
@@ -317,13 +358,14 @@ class PendingLoginManager:
         captcha_path.write_bytes(img_bytes)
         ensure_private_file(captcha_path)
 
-        store[login_id] = {
-            "cookies": cookies,
-            "created_at": now,
-            "expires_at": now + self.ttl_seconds,
-            "captcha_path": str(captcha_path),
+        store = {
+            login_id: {
+                "cookies": cookies,
+                "created_at": now,
+                "expires_at": now + self.ttl_seconds,
+                "captcha_path": str(captcha_path),
+            }
         }
-        store = self._prune_expired(store, now)
         self._save_pending(store)
 
         saved_user, saved_pwd, cred_source = resolve_credentials(self.env_file)
@@ -419,6 +461,7 @@ class PendingLoginManager:
         msg = str(result.get("message") or "")
 
         if code is not None and code >= 0:
+            self._clear_all_pending()
             merged_cookies = {**pending_cookies, **result_cookies}
             saved_cookies = self.client.save_cookie_dict(merged_cookies)
             credentials_saved = False
@@ -444,8 +487,8 @@ class PendingLoginManager:
                 "error_type": "secondary_auth_required",
                 "error": (
                     "教务系统触发了二次扫码认证（code=-302），通常是因为云端/异地 IP 触发风控。"
-                    "请先在本地浏览器完成 https://jxgl.wyu.edu.cn/ 扫码登录，再通过 "
-                    "import_session_cookie_file 或 set_session_cookie 导入浏览器 Cookie。"
+                    "请先在常用网络环境的浏览器中登录 https://jxgl.wyu.edu.cn/ 完成安全验证后，"
+                    "再重新调用 start_login 获取验证码登录。"
                 ),
             }
 

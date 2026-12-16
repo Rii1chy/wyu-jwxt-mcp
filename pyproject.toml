@@ -1,6 +1,6 @@
 [project]
 name = "wyu-jwxt-mcp"
-version = "0.3.0"
+version = "0.4.0"
 description = "MCP server for Wuyi University (五邑大学) academic management system (jxgl.wyu.edu.cn)"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,16 +13,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-gui = [
-    "pillow>=11.0.0,<14.0.0",
-]
 dev = [
     "pytest>=8.0.0,<10.0.0",
 ]
 
 [project.scripts]
 wyu-mcp = "wyu_mcp.server:main"
-wyu-login = "wyu_mcp.login_cli:main"
 
 [build-system]
 requires = ["hatchling"]

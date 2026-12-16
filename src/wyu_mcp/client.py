@@ -1,8 +1,8 @@
 """HTTP client for Wuyi University (jxgl.wyu.edu.cn) academic system.
 
-Supports academic queries (schedule, grades, exams, student profile, leave
-records) and optional leave application submission. Authentication uses an
-existing browser session cookie or the local interactive login helper.
+Supports academic queries (schedule, grades, fitness scores, exams, student
+profile, leave records) and optional leave application submission.
+Authentication uses the two-step conversational CAPTCHA login flow.
 """
 
 from __future__ import annotations
@@ -11,7 +11,9 @@ import json
 import mimetypes
 import os
 import re
-from datetime import date
+import threading
+import time
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -20,7 +22,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from . import write_private_text
-from .models import Course, Exam, Grade, LeaveApplication, StudentInfo
+from .models import Course, Exam, FitnessScore, Grade, LeaveApplication, StudentInfo
 
 DEFAULT_BASE_URL = "https://jxgl.wyu.edu.cn"
 ALLOWED_HOST = "jxgl.wyu.edu.cn"
@@ -32,14 +34,19 @@ DEFAULT_UA = (
 ALLOWED_LEAVE_UPLOAD_EXTS = ("jpg", "gif", "png", "bmp", "jpeg", "pdf", "zip", "rar")
 
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+_FALSY_VALUES = frozenset({"0", "false", "no", "off"})
+_ENV_PROXY_LOCK = threading.Lock()
+_READ_RETRY_ERRORS = (httpx.RemoteProtocolError, httpx.ConnectError)
+_SESSION_IDLE_WARNING_SECONDS = 25 * 60
 
 _SESSION_EXPIRED_MSG = (
     "教务系统登录态已过期（通常不活跃数十分钟至数小时后失效）。"
-    "请调用 start_login 获取验证码重新登录，或运行 wyu-login --web / 从浏览器导入新 Cookie"
-    "（若触发二次扫码认证，请使用浏览器登录后导入 Cookie）。"
+    "请调用 start_login 获取验证码图片，引导用户回复 4 位验证码后调用 complete_login 重新登录。"
 )
 _GRADES_PAGE_SIZE = 200
+_MIN_LEAVE_SERVER_PAGE_SIZE = 10
 _MAX_LEAVE_PAGE_SIZE = 300
+_FITNESS_PAGE_SIZE = 50
 _MAX_LEAVE_REASON_LEN = 300
 _DEFAULT_TOTAL_PERIODS = 12
 _INACTIVE_LEAVE_STATUS_CODES = frozenset({"0", "4"})  # 0=退回, 4=审核不通过
@@ -74,6 +81,19 @@ class SessionExpiredError(WyuJwxtError):
     """Raised when the user's browser session cookie is missing or expired."""
 
 
+def sanitize_no_proxy(raw: str) -> str:
+    """Remove bracketed IPv6 entries from NO_PROXY that crash httpx proxy parsing."""
+    cleaned_entries: list[str] = []
+    for item in (raw or "").split(","):
+        entry = item.strip()
+        if not entry:
+            continue
+        if "[" in entry or "]" in entry:
+            continue
+        cleaned_entries.append(entry)
+    return ",".join(cleaned_entries)
+
+
 def create_http_client(
     base_url: str = DEFAULT_BASE_URL,
     *,
@@ -82,17 +102,21 @@ def create_http_client(
     transport: httpx.BaseTransport | None = None,
     trust_env: bool | None = None,
 ) -> httpx.Client:
-    """Create an httpx.Client safe for cloud containers with non-standard NO_PROXY entries.
+    """Create an httpx.Client that respects system/cloud proxies while sanitizing NO_PROXY.
 
-    By default ``trust_env=False`` to avoid httpx crashing on bracketed IPv6
-    entries in ``NO_PROXY`` (common in cloud sandboxes/Kubernetes). Set
-    ``WYU_TRUST_ENV=true`` to opt back in; if httpx still raises ``ValueError``
-    while parsing proxy env vars, we fall back to ``trust_env=False``.
+    By default ``trust_env=True`` so cloud sandboxes (e.g. Muse) and proxied
+    environments work out of the box. Any bracketed IPv6 entries in ``NO_PROXY``
+    / ``no_proxy`` (which cause httpx to raise ``ValueError``) are temporarily
+    stripped while constructing the client without dropping ``HTTP_PROXY`` /
+    ``HTTPS_PROXY``. Set ``WYU_TRUST_ENV=false`` to force direct connections.
     """
     validated_url = validate_base_url(base_url)
     if trust_env is None:
-        raw_flag = os.environ.get("WYU_TRUST_ENV", "")
-        use_trust_env = raw_flag.strip().lower() in _TRUTHY_VALUES
+        raw_flag = os.environ.get("WYU_TRUST_ENV")
+        if raw_flag is None or not raw_flag.strip():
+            use_trust_env = True
+        else:
+            use_trust_env = raw_flag.strip().lower() not in _FALSY_VALUES
     else:
         use_trust_env = trust_env
 
@@ -111,13 +135,25 @@ def create_http_client(
     if transport is not None:
         kwargs["transport"] = transport
 
-    try:
+    if not use_trust_env:
         return httpx.Client(**kwargs)
-    except (ValueError, httpx.InvalidURL):
-        if use_trust_env:
-            kwargs["trust_env"] = False
-            return httpx.Client(**kwargs)
-        raise
+
+    with _ENV_PROXY_LOCK:
+        saved_env: dict[str, str] = {}
+        try:
+            for key in ("NO_PROXY", "no_proxy"):
+                raw_val = os.environ.get(key)
+                if raw_val is not None and ("[" in raw_val or "]" in raw_val):
+                    saved_env[key] = raw_val
+                    os.environ[key] = sanitize_no_proxy(raw_val)
+            try:
+                return httpx.Client(**kwargs)
+            except (ValueError, httpx.InvalidURL):
+                kwargs["trust_env"] = False
+                return httpx.Client(**kwargs)
+        finally:
+            for key, original in saved_env.items():
+                os.environ[key] = original
 
 
 def validate_base_url(url: str) -> str:
@@ -203,6 +239,50 @@ def _extract_welcome_user(html: str) -> tuple[str, str] | None:
     return user_id_match.group(1), user_name_match.group(1)
 
 
+def resolve_env_term_start_date(term_code: str) -> str | None:
+    """Resolve optional semester week-1 Monday date from WYU_TERM_START_DATE.
+
+    Supports either a single ISO date (e.g. ``2026-08-31``) or term-keyed pairs
+    (e.g. ``202601=2026-08-31,202502=2026-02-23``).
+    """
+    raw = os.environ.get("WYU_TERM_START_DATE", "").strip()
+    if not raw:
+        return None
+    if "=" not in raw:
+        try:
+            return date.fromisoformat(raw).isoformat()
+        except ValueError:
+            return None
+    for part in raw.split(","):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        key, val = part.split("=", 1)
+        if key.strip() == term_code:
+            try:
+                return date.fromisoformat(val.strip()).isoformat()
+            except ValueError:
+                return None
+    return None
+
+
+def _infer_term_start_date(courses: list[Course], week: int | None = None) -> str | None:
+    """Infer Week-1 Monday ISO date from any course carrying an exact class date (qsrq)."""
+    for course in courses:
+        if not course.date or not (1 <= course.weekday <= 7):
+            continue
+        target_week = week if week is not None else (course.weeks[0] if len(course.weeks) == 1 else None)
+        if target_week is None or target_week < 1:
+            continue
+        try:
+            class_day = date.fromisoformat(course.date[:10])
+        except ValueError:
+            continue
+        monday_week1 = class_day - timedelta(days=(target_week - 1) * 7 + (course.weekday - 1))
+        return monday_week1.isoformat()
+    return None
+
+
 def normalize_leave_type(leave_type: str) -> str:
     """Normalize leave type name or code to '01' (事假), '02' (病假), or '03' (竞训)."""
     key = str(leave_type or "").strip()
@@ -251,13 +331,15 @@ def calculate_leave_duration(
 
 
 class WyuJwxtClient:
-    """HTTP client backed by a user-provided browser Cookie."""
+    """HTTP client backed by the locally persisted academic system session."""
 
     SCHEDULE_PAGE = "/new/student/xsgrkb/main.page"
     SCHEDULE_DATA = "/new/student/xsgrkb/getCalendarWeekDatas"
     GRADES_PAGE = "/new/student/xskccj/main.page"
     GRADES_LIST = "/new/student/xskccj/kccjList.page"
     GRADES_DATA = "/new/student/xskccj/kccjDatas"
+    FITNESS_PAGE = "/new/student/xstccj"
+    FITNESS_DATA = "/new/student/xstccj/datas"
     EXAMS_PAGE = "/new/student/xsksrw/list.page"
     EXAMS_DATA = "/new/student/xsksrw/paginateXsksrw"
     STUDENT_INFO_PAGE = "/new/student/xjkpxx/edit.page"
@@ -281,59 +363,77 @@ class WyuJwxtClient:
         self.timeout = timeout
         self._transport = transport
         self._cookies: dict[str, str] = {}
+        self._session_meta: dict[str, Any] = {}
         self._load_cookies()
 
     def _load_cookies(self) -> None:
         env_cookie = os.environ.get("WYU_COOKIE", "").strip()
         if env_cookie:
             self._cookies = parse_cookie_string(env_cookie)
+            self._session_meta = {}
             return
         if not self.session_file.exists():
+            self._cookies = {}
+            self._session_meta = {}
             return
         try:
             data = json.loads(self.session_file.read_text(encoding="utf-8"))
             cookies = data.get("cookies")
             if isinstance(cookies, dict):
                 self._cookies = {str(k): str(v) for k, v in cookies.items()}
+            self._session_meta = {
+                "saved_at": data.get("saved_at"),
+                "last_verified_at": data.get("last_verified_at"),
+            }
         except (OSError, json.JSONDecodeError):
             self._cookies = {}
+            self._session_meta = {}
+
+    def _persist_session(self) -> None:
+        payload: dict[str, Any] = {
+            "base_url": self.base_url,
+            "cookies": self._cookies,
+        }
+        if self._session_meta.get("saved_at") is not None:
+            payload["saved_at"] = self._session_meta["saved_at"]
+        if self._session_meta.get("last_verified_at") is not None:
+            payload["last_verified_at"] = self._session_meta["last_verified_at"]
+        write_private_text(
+            self.session_file,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+        )
+
+    def _touch_session_verified(self) -> None:
+        now = time.time()
+        self._session_meta["last_verified_at"] = now
+        if self._session_meta.get("saved_at") is None:
+            self._session_meta["saved_at"] = now
+        if self._cookies and not os.environ.get("WYU_COOKIE", "").strip():
+            try:
+                self._persist_session()
+            except OSError:
+                pass
 
     def save_cookie_dict(self, cookies: dict[str, str]) -> dict[str, str]:
         cleaned = {str(k).strip(): str(v).strip() for k, v in cookies.items() if str(k).strip()}
         if not cleaned:
             raise WyuJwxtError("未能获取到有效 Cookie。")
+        now = time.time()
         self._cookies = cleaned
-        write_private_text(
-            self.session_file,
-            json.dumps({"base_url": self.base_url, "cookies": cleaned}, ensure_ascii=False, indent=2),
-        )
+        self._session_meta = {"saved_at": now, "last_verified_at": now}
+        self._persist_session()
         return cleaned
 
     def save_cookie_string(self, raw_cookie: str) -> dict[str, str]:
         parsed = parse_cookie_string(raw_cookie)
         if not parsed:
-            raise WyuJwxtError("未能从输入中解析出有效 Cookie，请粘贴浏览器中的 Cookie 或 JSESSIONID。")
+            raise WyuJwxtError("未能从输入中解析出有效 Cookie。")
         return self.save_cookie_dict(parsed)
-
-    def import_cookie_file(self, file_path: Path, delete_after: bool = False) -> dict[str, str]:
-        """Read a Cookie string from a local file and save it into the session file."""
-        if not file_path.is_file():
-            raise WyuJwxtError(f"Cookie 文件不存在：{file_path}")
-        try:
-            raw = file_path.read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise WyuJwxtError(f"读取 Cookie 文件失败：{exc}") from exc
-        parsed = self.save_cookie_string(raw)
-        if delete_after:
-            try:
-                file_path.unlink()
-            except OSError:
-                pass
-        return parsed
 
     def clear_session(self) -> bool:
         """Delete the local session file and clear in-memory cookies."""
         self._cookies = {}
+        self._session_meta = {}
         if not self.session_file.exists():
             return False
         try:
@@ -345,8 +445,8 @@ class WyuJwxtClient:
     def _make_client(self) -> httpx.Client:
         if not self._cookies:
             raise SessionExpiredError(
-                "尚未配置教务系统登录态。请调用 start_login 获取验证码登录，"
-                "或运行 wyu-login --web / 从浏览器导入 Cookie。"
+                "尚未登录教务系统。请调用 start_login 获取验证码图片，"
+                "引导用户回复 4 位验证码后调用 complete_login 完成登录。"
             )
         return create_http_client(
             base_url=self.base_url,
@@ -377,16 +477,27 @@ class WyuJwxtClient:
         path: str,
         params: dict[str, Any] | None = None,
         referer: str | None = None,
+        *,
+        retry: bool = True,
     ) -> str:
         headers = {"Referer": referer} if referer else {}
-        try:
-            resp = client.get(path, params=params, headers=headers)
-            resp.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise WyuJwxtError(f"请求 {path} 失败: {exc}") from exc
-
-        self._ensure_not_login_page(resp)
-        return resp.text
+        max_attempts = 2 if retry else 1
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts):
+            try:
+                resp = client.get(path, params=params, headers=headers)
+                resp.raise_for_status()
+                self._ensure_not_login_page(resp)
+                return resp.text
+            except _READ_RETRY_ERRORS as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    time.sleep(0.3)
+                    continue
+                raise WyuJwxtError(f"请求 {path} 失败: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise WyuJwxtError(f"请求 {path} 失败: {exc}") from exc
+        raise WyuJwxtError(f"请求 {path} 失败: {last_exc}")
 
     def _post_json(
         self,
@@ -394,36 +505,58 @@ class WyuJwxtClient:
         path: str,
         data: dict[str, Any],
         referer: str,
+        *,
+        retry: bool = True,
     ) -> dict[str, Any]:
         headers = {
             "Referer": referer,
             "X-Requested-With": "XMLHttpRequest",
         }
-        try:
-            resp = client.post(path, data=data, headers=headers)
-            resp.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise WyuJwxtError(f"请求 {path} 失败: {exc}") from exc
+        max_attempts = 2 if retry else 1
+        last_exc: Exception | None = None
+        resp: httpx.Response | None = None
+        for attempt in range(max_attempts):
+            try:
+                resp = client.post(path, data=data, headers=headers)
+                resp.raise_for_status()
+                break
+            except _READ_RETRY_ERRORS as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts:
+                    time.sleep(0.3)
+                    continue
+                raise WyuJwxtError(f"请求 {path} 失败: {exc}") from exc
+            except httpx.HTTPError as exc:
+                raise WyuJwxtError(f"请求 {path} 失败: {exc}") from exc
 
+        assert resp is not None
         self._ensure_not_login_page(resp)
         try:
             payload = resp.json()
         except ValueError as exc:
             raise SessionExpiredError(
-                "教务系统未返回 JSON 数据（通常是 Cookie 已失效或被重定向到登录页）。"
+                "教务系统未返回 JSON 数据（通常是登录态已失效或被重定向到登录页）。"
             ) from exc
 
         self._check_api_error(payload, "教务系统返回错误")
         return payload
 
     def check_session(self) -> dict[str, Any]:
-        """Verify whether the stored session cookie is currently valid."""
+        """Verify whether the stored session is currently valid and report activity metrics."""
         self._load_cookies()
         if not self._cookies:
             return {
                 "logged_in": False,
-                "reason": "未配置 Cookie，请先在浏览器登录 https://jxgl.wyu.edu.cn/ 并调用 set_session_cookie 导入。",
+                "reason": (
+                    "尚未登录教务系统。请调用 start_login 获取验证码图片，"
+                    "引导用户回复 4 位验证码后调用 complete_login 完成登录。"
+                ),
             }
+        prev_verified = self._session_meta.get("last_verified_at")
+        saved_at = self._session_meta.get("saved_at")
+        now = time.time()
+        idle_before_check = int(max(0.0, now - float(prev_verified))) if prev_verified else None
+
         try:
             with self._make_client() as client:
                 html = self._get_text(client, self.WELCOME_PAGE)
@@ -434,26 +567,42 @@ class WyuJwxtClient:
         if user is None:
             return {
                 "logged_in": False,
-                "reason": "Cookie 可能已过期，未能从欢迎页识别到当前登录用户信息。",
+                "reason": (
+                    "教务系统登录态可能已过期，未能从欢迎页识别到当前登录用户信息。"
+                    "请调用 start_login 重新获取验证码登录。"
+                ),
             }
+
+        self._touch_session_verified()
         student_id, name = user
+        session_age = int(max(0.0, time.time() - float(saved_at))) if saved_at else None
+        expiry_warning = (
+            f"距离上次活跃已过去 {idle_before_check // 60} 分钟，教务系统会话可能随时过期，建议保持活跃或随时准备重登。"
+            if idle_before_check is not None and idle_before_check >= _SESSION_IDLE_WARNING_SECONDS
+            else None
+        )
         return {
             "logged_in": True,
             "student_id": student_id,
             "name": name,
             "base_url": self.base_url,
+            "session_age_seconds": session_age,
+            "idle_seconds_before_check": idle_before_check,
+            "expiry_warning": expiry_warning,
         }
 
-    def get_schedule(
+    def get_schedule_with_meta(
         self,
         academic_year: int,
         semester: int,
         week: int | None = None,
-    ) -> list[Course]:
-        """Fetch course timetable for the specified term (and optional week)."""
+        cached_term_start_date: str | None = None,
+    ) -> tuple[list[Course], str | None]:
+        """Fetch course timetable and resolve the term's Week-1 Monday date (YYYY-MM-DD)."""
         self._load_cookies()
         xnxqdm = build_term_code(academic_year, semester)
         d1, d2 = _build_schedule_date_range(academic_year, semester)
+        referer = f"{self.base_url}{self.SCHEDULE_PAGE}"
 
         with self._make_client() as client:
             schedule_html = self._get_text(client, self.SCHEDULE_PAGE, params={"xnxqdm": xnxqdm})
@@ -468,12 +617,54 @@ class WyuJwxtClient:
                     "d1": d1,
                     "d2": d2,
                 },
-                referer=f"{self.base_url}{self.SCHEDULE_PAGE}",
+                referer=referer,
             )
 
-        courses = [Course.from_raw(row) for row in (result.get("data") or []) if isinstance(row, dict)]
-        if week is not None:
-            courses = [c for c in courses if not c.weeks or week in c.weeks]
+            courses = [Course.from_raw(row) for row in (result.get("data") or []) if isinstance(row, dict)]
+            if week is not None:
+                courses = [c for c in courses if not c.weeks or week in c.weeks]
+
+            term_start_date = (
+                resolve_env_term_start_date(xnxqdm)
+                or _infer_term_start_date(courses, week=week)
+                or cached_term_start_date
+            )
+
+            if term_start_date is None and week is None and courses:
+                all_weeks = [w for c in courses for w in c.weeks if w >= 1]
+                probe_week = min(all_weeks) if all_weeks else 1
+                try:
+                    probe_result = self._post_json(
+                        client,
+                        self.SCHEDULE_DATA,
+                        data={
+                            "xnxqdm": xnxqdm,
+                            "zc": str(probe_week),
+                            "d1": d1,
+                            "d2": d2,
+                        },
+                        referer=referer,
+                    )
+                    probe_courses = [
+                        Course.from_raw(row)
+                        for row in (probe_result.get("data") or [])
+                        if isinstance(row, dict)
+                    ]
+                    term_start_date = _infer_term_start_date(probe_courses, week=probe_week)
+                except WyuJwxtError:
+                    term_start_date = None
+
+        self._touch_session_verified()
+        return courses, term_start_date
+
+    def get_schedule(
+        self,
+        academic_year: int,
+        semester: int,
+        week: int | None = None,
+    ) -> list[Course]:
+        """Fetch course timetable for the specified term (and optional week)."""
+        courses, _ = self.get_schedule_with_meta(academic_year, semester, week=week)
         return courses
 
     def get_grades(
@@ -527,7 +718,39 @@ class WyuJwxtClient:
                 if not rows or page * _GRADES_PAGE_SIZE >= total:
                     break
                 page += 1
+        self._touch_session_verified()
         return grades
+
+    def get_fitness_scores(self) -> list[FitnessScore]:
+        """Fetch student physical fitness test scores (PII strictly filtered out)."""
+        self._load_cookies()
+        referer = f"{self.base_url}{self.FITNESS_PAGE}"
+        page = 1
+        records: list[FitnessScore] = []
+
+        with self._make_client() as client:
+            self._get_text(client, self.FITNESS_PAGE)
+            while True:
+                result = self._post_json(
+                    client,
+                    self.FITNESS_DATA,
+                    data={
+                        "page": str(page),
+                        "rows": str(_FITNESS_PAGE_SIZE),
+                        "sort": "xnxqdm",
+                        "order": "desc",
+                    },
+                    referer=referer,
+                )
+                rows = result.get("rows") or []
+                records.extend(FitnessScore.from_raw(row) for row in rows if isinstance(row, dict))
+                total = int(result.get("total") or 0)
+                if not rows or page * _FITNESS_PAGE_SIZE >= total:
+                    break
+                page += 1
+
+        self._touch_session_verified()
+        return records
 
     def get_exams(self, academic_year: int, semester: int) -> list[Exam]:
         """Fetch exam schedule for the specified term."""
@@ -544,6 +767,7 @@ class WyuJwxtClient:
                 referer=referer,
             )
 
+        self._touch_session_verified()
         return [Exam.from_raw(row) for row in (result.get("rows") or []) if isinstance(row, dict)]
 
     def get_student_info(self) -> StudentInfo:
@@ -575,6 +799,7 @@ class WyuJwxtClient:
         if not fields:
             raise WyuJwxtError("未能从学籍卡片页面解析出任何字段，教务系统页面结构可能已变更。")
 
+        self._touch_session_verified()
         student_id, name = user
         return StudentInfo.from_welcome_and_form(student_id, name, fields)
 
@@ -583,7 +808,12 @@ class WyuJwxtClient:
         page: int = 1,
         page_size: int = 100,
     ) -> tuple[list[LeaveApplication], int]:
-        """Fetch student leave application records."""
+        """Fetch student leave application records.
+
+        WYU's EasyUI datagrid enforces a minimum page size of 10 rows. When the
+        caller requests ``page_size < 10``, this method performs virtual
+        pagination over backend 10-row pages and returns the exact slice.
+        """
         if page < 1:
             raise ValueError("page 必须 >= 1")
         if page_size < 1 or page_size > _MAX_LEAVE_PAGE_SIZE:
@@ -593,21 +823,58 @@ class WyuJwxtClient:
 
         with self._make_client() as client:
             self._get_text(client, self.LEAVE_PAGE)
-            result = self._post_json(
-                client,
-                self.LEAVE_DATA,
-                data={
-                    "page": str(page),
-                    "rows": str(page_size),
-                    "sort": "k501.cjsj",
-                    "order": "desc",
-                },
-                referer=referer,
-            )
+            if page_size >= _MIN_LEAVE_SERVER_PAGE_SIZE:
+                result = self._post_json(
+                    client,
+                    self.LEAVE_DATA,
+                    data={
+                        "page": str(page),
+                        "rows": str(page_size),
+                        "sort": "k501.cjsj",
+                        "order": "desc",
+                    },
+                    referer=referer,
+                )
+                rows = result.get("rows") or []
+                applications = [LeaveApplication.from_raw(row) for row in rows if isinstance(row, dict)]
+                total = int(result.get("total") or len(applications))
+            else:
+                srv_size = _MIN_LEAVE_SERVER_PAGE_SIZE
+                start_idx = (page - 1) * page_size
+                end_idx = start_idx + page_size
+                first_srv_page = start_idx // srv_size + 1
+                last_srv_page = (end_idx - 1) // srv_size + 1
 
-        rows = result.get("rows") or []
-        applications = [LeaveApplication.from_raw(row) for row in rows if isinstance(row, dict)]
-        total = int(result.get("total") or len(applications))
+                combined_rows: list[dict[str, Any]] = []
+                total = 0
+                for srv_page in range(first_srv_page, last_srv_page + 1):
+                    result = self._post_json(
+                        client,
+                        self.LEAVE_DATA,
+                        data={
+                            "page": str(srv_page),
+                            "rows": str(srv_size),
+                            "sort": "k501.cjsj",
+                            "order": "desc",
+                        },
+                        referer=referer,
+                    )
+                    total = int(result.get("total") or total)
+                    page_rows = [row for row in (result.get("rows") or []) if isinstance(row, dict)]
+                    combined_rows.extend(page_rows)
+                    if len(page_rows) < srv_size:
+                        break
+
+                base_offset = (first_srv_page - 1) * srv_size
+                slice_start = start_idx - base_offset
+                slice_end = end_idx - base_offset
+                applications = [
+                    LeaveApplication.from_raw(row) for row in combined_rows[slice_start:slice_end]
+                ]
+                if total == 0:
+                    total = len(applications)
+
+        self._touch_session_verified()
         return applications, total
 
     def search_teachers(self, query: str = "") -> list[dict[str, str]]:
@@ -622,6 +889,7 @@ class WyuJwxtClient:
                 data={"q": cleaned_query} if cleaned_query else {},
                 referer=referer,
             )
+        self._touch_session_verified()
         rows = payload if isinstance(payload, list) else payload.get("rows") or payload.get("data") or []
         return [
             {
@@ -852,7 +1120,9 @@ class WyuJwxtClient:
                 post_data["teadm"] = teacher_code.strip()
 
             try:
-                result = self._post_json(client, self.LEAVE_ADD, data=post_data, referer=add_referer)
+                result = self._post_json(
+                    client, self.LEAVE_ADD, data=post_data, referer=add_referer, retry=False
+                )
             except WyuJwxtError as exc:
                 if isinstance(exc.__cause__, httpx.TimeoutException):
                     return self._reconcile_leave_timeout(
@@ -865,6 +1135,7 @@ class WyuJwxtClient:
                     )
                 raise
 
+        self._touch_session_verified()
         return {
             "ok": True,
             "message": str(result.get("message") or "提交成功"),

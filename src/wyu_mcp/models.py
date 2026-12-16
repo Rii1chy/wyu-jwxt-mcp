@@ -112,6 +112,7 @@ class Course(BaseModel):
     weekday: int = Field(default=0, description="星期几（ISO标准：1=周一 ... 7=周日）")
     weekday_name: str = Field(default="", description="星期中文名，如 周一")
     weeks: list[int] = Field(default_factory=list, description="上课周次列表")
+    date: str = Field(default="", description="上课日期（YYYY-MM-DD，按单周查询或推算得出）")
     term_code: str = Field(default="", description="学年学期代码，如 202502")
     course_code: str = Field(default="", description="课程编号")
 
@@ -127,6 +128,7 @@ class Course(BaseModel):
             weekday=iso_weekday,
             weekday_name=_WEEKDAY_NAMES.get(iso_weekday, ""),
             weeks=_parse_weeks(raw.get("zc")),
+            date=_clean_str(raw, "qsrq"),
             term_code=_clean_str(raw, "xnxqdm"),
             course_code=_clean_str(raw, "kcbh"),
         )
@@ -278,4 +280,87 @@ class LeaveApplication(BaseModel):
             audit_status_code=status_code,
             audit_status=_clean_str(raw, "shztmc") or _LEAVE_AUDIT_STATUS.get(status_code, "未知"),
             audit_note=_clean_str(raw, "shjgsm"),
+        )
+
+
+class FitnessScore(BaseModel):
+    """Physical fitness test record (strictly excluding PII such as ID number / phone / address)."""
+
+    term: str = Field(default="", description="学年学期名称，如 2025-2026-1")
+    total_score: float | None = Field(default=None, description="体测总分")
+    grade_level: str = Field(default="", description="总评等级（优秀/良好/及格/不及格等）")
+    remark: str = Field(default="", description="成绩备注（无/免测等）")
+    bonus_score: float | None = Field(default=None, description="附加分")
+    height_cm: float | None = Field(default=None, description="身高（cm）")
+    weight_kg: float | None = Field(default=None, description="体重（kg）")
+    bmi_score: float | None = Field(default=None, description="BMI 评分")
+    bmi_level: str = Field(default="", description="BMI 等级（正常/低体重/超重/肥胖）")
+    vital_capacity_ml: float | None = Field(default=None, description="肺活量（ml）")
+    vital_capacity_score: float | None = Field(default=None, description="肺活量评分")
+    vital_capacity_level: str = Field(default="", description="肺活量等级")
+    run_50m_seconds: float | None = Field(default=None, description="50 米跑成绩（秒）")
+    run_50m_score: float | None = Field(default=None, description="50 米跑评分")
+    run_50m_level: str = Field(default="", description="50 米跑等级")
+    standing_long_jump_cm: float | None = Field(default=None, description="立定跳远成绩（cm）")
+    standing_long_jump_score: float | None = Field(default=None, description="立定跳远评分")
+    standing_long_jump_level: str = Field(default="", description="立定跳远等级")
+    sit_and_reach_cm: float | None = Field(default=None, description="坐位体前屈成绩（cm）")
+    sit_and_reach_score: float | None = Field(default=None, description="坐位体前屈评分")
+    sit_and_reach_level: str = Field(default="", description="坐位体前屈等级")
+    endurance_run_item: str = Field(default="1000米/800米跑", description="耐力跑项目名称（男1000米/女800米）")
+    endurance_run_seconds: float | None = Field(default=None, description="耐力跑成绩（秒）")
+    endurance_run_score: float | None = Field(default=None, description="耐力跑评分")
+    endurance_run_level: str = Field(default="", description="耐力跑等级")
+    endurance_run_bonus: float | None = Field(default=None, description="耐力跑加分")
+    strength_item: str = Field(default="引体向上/仰卧起坐", description="力量项目名称（男引体向上/女仰卧起坐）")
+    strength_count: float | None = Field(default=None, description="力量项目次数")
+    strength_score: float | None = Field(default=None, description="力量项目评分")
+    strength_level: str = Field(default="", description="力量项目等级")
+    strength_bonus: float | None = Field(default=None, description="力量项目加分")
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> "FitnessScore":
+        gender_code = _clean_str(raw, "xbdm")
+        if gender_code == "1":
+            endurance_item = "1000米跑"
+            strength_item = "引体向上"
+        elif gender_code == "2":
+            endurance_item = "800米跑"
+            strength_item = "1分钟仰卧起坐"
+        else:
+            endurance_item = "1000米/800米跑"
+            strength_item = "引体向上/仰卧起坐"
+
+        return cls(
+            term=_clean_str(raw, "xnxqmc"),
+            total_score=_to_float(raw.get("zf")),
+            grade_level=_clean_str(raw, "dj"),
+            remark=_clean_str(raw, "cjbzmc"),
+            bonus_score=_to_float(raw.get("fjf")),
+            height_cm=_to_float(raw.get("sg")),
+            weight_kg=_to_float(raw.get("tz")),
+            bmi_score=_to_float(raw.get("tzpf")),
+            bmi_level=_clean_str(raw, "tzdj"),
+            vital_capacity_ml=_to_float(raw.get("fhl")),
+            vital_capacity_score=_to_float(raw.get("fhlpf")),
+            vital_capacity_level=_clean_str(raw, "fhldj"),
+            run_50m_seconds=_to_float(raw.get("wsm")),
+            run_50m_score=_to_float(raw.get("wsmpf")),
+            run_50m_level=_clean_str(raw, "wsmdj"),
+            standing_long_jump_cm=_to_float(raw.get("ldty")),
+            standing_long_jump_score=_to_float(raw.get("ldtypf")),
+            standing_long_jump_level=_clean_str(raw, "ldtydj"),
+            sit_and_reach_cm=_to_float(raw.get("zwtqq")),
+            sit_and_reach_score=_to_float(raw.get("zwtqqpf")),
+            sit_and_reach_level=_clean_str(raw, "zwtqqdj"),
+            endurance_run_item=endurance_item,
+            endurance_run_seconds=_to_float(raw.get("yqmorbbm")),
+            endurance_run_score=_to_float(raw.get("yqmorbbmpf")),
+            endurance_run_level=_clean_str(raw, "yqmorbbmdj"),
+            endurance_run_bonus=_to_float(raw.get("yqmorbbmjf")),
+            strength_item=strength_item,
+            strength_count=_to_float(raw.get("ytxsorywqz")),
+            strength_score=_to_float(raw.get("ytxsorywqzpf")),
+            strength_level=_clean_str(raw, "ytxsorywqzdj"),
+            strength_bonus=_to_float(raw.get("ytxsorywqzjf")),
         )

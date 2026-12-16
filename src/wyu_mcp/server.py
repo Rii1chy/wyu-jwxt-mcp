@@ -10,7 +10,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
-from pathlib import Path
+from datetime import date, timedelta
 from typing import Any
 
 import mcp.types as types
@@ -24,10 +24,14 @@ from .client import (
     SessionExpiredError,
     WyuJwxtClient,
     WyuJwxtError,
+    build_term_code,
+    resolve_env_term_start_date,
     validate_base_url,
 )
 
 _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+_PENDING_LEAVE_STATUS_CODES = frozenset({"0", "1"})
+_PENDING_LEAVE_STATUS_NAMES = frozenset({"未审核", "审核中"})
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -95,7 +99,9 @@ ALLOW_SENSITIVE_INFO = _env_flag("WYU_ALLOW_SENSITIVE_INFO", default=False)
 
 # Default cache TTLs (seconds)
 SCHEDULE_TTL = 6 * 3600
+TERM_START_TTL = 30 * 24 * 3600
 GRADES_TTL = 6 * 3600
+FITNESS_TTL = 6 * 3600
 EXAMS_TTL = 3 * 3600
 INFO_TTL = 24 * 3600
 LEAVE_TTL = 5 * 60
@@ -104,9 +110,11 @@ mcp = MCPServer(
     "wyu-jwxt",
     instructions=(
         "五邑大学教务管理系统（https://jxgl.wyu.edu.cn/）查询与可选请假服务。"
-        "首次使用或登录态过期时，可直接调用 `start_login` 获取验证码图片并在对话中引导用户输入 4 位验证码后调用 `complete_login` 完成登录"
-        "（首次登录可传入学号/密码并设置 save_credentials=true 保存到 ~/.wyu-jwxt/.env，后续重登只需 4 位验证码）；"
-        "在本地桌面环境也可运行 `wyu-login --web`，或从本地文件导入浏览器 Cookie（`import_session_cookie_file`）。"
+        "支持课表（含学期起始日/当前周次/课程日期与时间冲突检测）、课程成绩（含变动检测）、"
+        "体测成绩、考试安排（含倒计时）、学籍信息（默认脱敏）、请假记录（含待审核汇总）及会话保活。"
+        "登录统一采用两步对话式登录：先调用 `start_login` 获取 4 位图形验证码图片，引导用户回复验证码后"
+        "调用 `complete_login` 完成登录（首次登录可传入学号/密码并设置 save_credentials=true 保存到 "
+        "~/.wyu-jwxt/.env，或提前配置 WYU_USERNAME / WYU_PASSWORD 环境变量，后续重登只需 4 位验证码）。"
     ),
 )
 
@@ -129,7 +137,7 @@ def _cache_meta(res: dict[str, Any]) -> dict[str, Any]:
     return meta
 
 
-def _error_response(exc: Exception, *, include_ok: bool = False) -> dict[str, Any]:
+def _error_payload(exc: Exception, *, include_ok: bool = False) -> dict[str, Any]:
     if isinstance(exc, ValueError):
         error_type = "invalid_arguments"
     elif isinstance(exc, SessionExpiredError):
@@ -142,15 +150,43 @@ def _error_response(exc: Exception, *, include_ok: bool = False) -> dict[str, An
     return payload
 
 
-def _session_save_response(parsed: dict[str, str], **extra: Any) -> dict[str, Any]:
-    status = _client.check_session()
-    return {
-        "ok": bool(status.get("logged_in")),
-        "saved_cookie_keys": list(parsed.keys()),
-        "session_file": str(SESSION_FILE),
-        **extra,
-        **status,
-    }
+def _tool_ok_result(
+    payload: dict[str, Any],
+    *,
+    extra_content: list[types.ContentBlock] | None = None,
+) -> types.CallToolResult:
+    """Wrap a structured success payload into an MCP CallToolResult with is_error=False."""
+    content: list[types.ContentBlock] = [
+        types.TextContent(
+            type="text",
+            text=json.dumps(payload, ensure_ascii=False),
+        )
+    ]
+    if extra_content:
+        content.extend(extra_content)
+    return types.CallToolResult(
+        content=content,
+        structured_content=payload,
+        is_error=False,
+    )
+
+
+def _tool_error_result(payload: dict[str, Any]) -> types.CallToolResult:
+    """Wrap a structured business error into an MCP CallToolResult with is_error=True."""
+    return types.CallToolResult(
+        content=[
+            types.TextContent(
+                type="text",
+                text=json.dumps(payload, ensure_ascii=False),
+            )
+        ],
+        structured_content=payload,
+        is_error=True,
+    )
+
+
+def _error_tool_result(exc: Exception, *, include_ok: bool = False) -> types.CallToolResult:
+    return _tool_error_result(_error_payload(exc, include_ok=include_ok))
 
 
 def _summarize_grades(grades: list[dict[str, Any]]) -> dict[str, Any]:
@@ -192,6 +228,227 @@ def _summarize_grades(grades: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _grade_identity(item: dict[str, Any]) -> tuple[str, str, str]:
+    return (
+        str(item.get("term") or "").strip(),
+        str(item.get("course_code") or "").strip(),
+        str(item.get("course_name") or "").strip(),
+    )
+
+
+def _diff_grades(
+    previous: list[dict[str, Any]],
+    current: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Compare a newly fetched grade list against a previous cached snapshot."""
+    prev_map: dict[tuple[str, str, str], dict[str, Any]] = {
+        _grade_identity(item): item for item in previous if isinstance(item, dict)
+    }
+    added: list[dict[str, Any]] = []
+    updated: list[dict[str, Any]] = []
+
+    for item in current:
+        if not isinstance(item, dict):
+            continue
+        key = _grade_identity(item)
+        old = prev_map.get(key)
+        if old is None:
+            added.append(item)
+            continue
+        changed_fields = [
+            field
+            for field in ("score", "gpa", "credit", "exam_type")
+            if old.get(field) != item.get(field)
+        ]
+        if changed_fields:
+            updated.append(
+                {
+                    "term": item.get("term", ""),
+                    "course_code": item.get("course_code", ""),
+                    "course_name": item.get("course_name", ""),
+                    "changed_fields": changed_fields,
+                    "previous": {f: old.get(f) for f in changed_fields},
+                    "current": {f: item.get(f) for f in changed_fields},
+                }
+            )
+
+    return {
+        "has_changes": bool(added or updated),
+        "added_count": len(added),
+        "updated_count": len(updated),
+        "added": added,
+        "updated": updated,
+    }
+
+
+def _parse_iso_date(raw: str | None) -> date | None:
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw).strip()[:10])
+    except ValueError:
+        return None
+
+
+def _compute_current_week(term_start_date: str | None, today_date: date) -> int | None:
+    start = _parse_iso_date(term_start_date)
+    if start is None:
+        return None
+    delta_days = (today_date - start).days
+    if delta_days < 0:
+        return None
+    return delta_days // 7 + 1
+
+
+def _attach_course_dates(
+    courses: list[dict[str, Any]],
+    term_start_date: str | None,
+    week_filter: int | None,
+) -> list[dict[str, Any]]:
+    start = _parse_iso_date(term_start_date)
+    enriched: list[dict[str, Any]] = []
+    for raw_course in courses:
+        item = dict(raw_course)
+        weekday = int(item.get("weekday") or 0)
+        if start is not None and 1 <= weekday <= 7:
+            if week_filter is not None and week_filter >= 1:
+                course_date = start + timedelta(days=(week_filter - 1) * 7 + (weekday - 1))
+                item["date"] = course_date.isoformat()
+            else:
+                weeks = [int(w) for w in (item.get("weeks") or []) if int(w) >= 1]
+                dates = [
+                    (start + timedelta(days=(w - 1) * 7 + (weekday - 1))).isoformat()
+                    for w in weeks
+                ]
+                item["dates"] = dates
+                if len(dates) == 1 and not item.get("date"):
+                    item["date"] = dates[0]
+        enriched.append(item)
+    return enriched
+
+
+def _parse_hhmm(raw: str | None) -> int | None:
+    if not raw or ":" not in raw:
+        return None
+    try:
+        hh, mm = raw.strip().split(":", 1)
+        return int(hh) * 60 + int(mm)
+    except ValueError:
+        return None
+
+
+def _detect_schedule_conflicts(
+    courses: list[dict[str, Any]],
+    week_filter: int | None,
+) -> list[dict[str, Any]]:
+    """Detect courses with overlapping weekday, weeks, and time/section ranges."""
+    conflicts: list[dict[str, Any]] = []
+    n = len(courses)
+    for i in range(n):
+        c1 = courses[i]
+        wd1 = int(c1.get("weekday") or 0)
+        if wd1 <= 0:
+            continue
+        w1 = set(int(w) for w in (c1.get("weeks") or []))
+        s1, e1 = _parse_hhmm(c1.get("start_time")), _parse_hhmm(c1.get("end_time"))
+        sec1 = set(int(s) for s in (c1.get("sections") or []))
+
+        for j in range(i + 1, n):
+            c2 = courses[j]
+            if int(c2.get("weekday") or 0) != wd1:
+                continue
+            w2 = set(int(w) for w in (c2.get("weeks") or []))
+            if week_filter is not None:
+                overlap_weeks = [week_filter]
+            else:
+                overlap_weeks = sorted(w1 & w2)
+                if not overlap_weeks:
+                    continue
+
+            s2, e2 = _parse_hhmm(c2.get("start_time")), _parse_hhmm(c2.get("end_time"))
+            sec2 = set(int(s) for s in (c2.get("sections") or []))
+
+            if s1 is not None and e1 is not None and s2 is not None and e2 is not None:
+                overlaps = s1 < e2 and s2 < e1
+                overlap_range = (
+                    f"{max(s1, s2) // 60:02d}:{max(s1, s2) % 60:02d}-"
+                    f"{min(e1, e2) // 60:02d}:{min(e1, e2) % 60:02d}"
+                    if overlaps
+                    else ""
+                )
+            else:
+                overlaps = bool(sec1 & sec2)
+                overlap_range = ""
+
+            if not overlaps:
+                continue
+
+            conflicts.append(
+                {
+                    "weekday": wd1,
+                    "weekday_name": str(c1.get("weekday_name") or ""),
+                    "overlap_weeks": overlap_weeks,
+                    "overlap_time": overlap_range,
+                    "courses": [
+                        {
+                            "name": str(c1.get("name") or ""),
+                            "sections": c1.get("sections") or [],
+                            "time": f"{c1.get('start_time') or ''}-{c1.get('end_time') or ''}",
+                            "classroom": str(c1.get("classroom") or ""),
+                            "teacher": str(c1.get("teacher") or ""),
+                        },
+                        {
+                            "name": str(c2.get("name") or ""),
+                            "sections": c2.get("sections") or [],
+                            "time": f"{c2.get('start_time') or ''}-{c2.get('end_time') or ''}",
+                            "classroom": str(c2.get("classroom") or ""),
+                            "teacher": str(c2.get("teacher") or ""),
+                        },
+                    ],
+                }
+            )
+    return conflicts
+
+
+def _enrich_exams_with_countdown(
+    exams: list[dict[str, Any]],
+    today_date: date,
+) -> list[dict[str, Any]]:
+    enriched: list[dict[str, Any]] = []
+    for raw_exam in exams:
+        item = dict(raw_exam)
+        exam_date = _parse_iso_date(item.get("date"))
+        if exam_date is not None:
+            delta = (exam_date - today_date).days
+            item["days_until"] = delta
+            if delta > 0:
+                item["status"] = "upcoming"
+            elif delta == 0:
+                item["status"] = "today"
+            else:
+                item["status"] = "finished"
+        else:
+            item["days_until"] = None
+            item["status"] = "unknown"
+        enriched.append(item)
+    return enriched
+
+
+def _summarize_leaves(items: list[dict[str, Any]]) -> dict[str, Any]:
+    status_counts: dict[str, int] = {}
+    pending_count = 0
+    for item in items:
+        status_name = str(item.get("audit_status") or "未知").strip() or "未知"
+        status_code = str(item.get("audit_status_code") or "").strip()
+        status_counts[status_name] = status_counts.get(status_name, 0) + 1
+        if status_code in _PENDING_LEAVE_STATUS_CODES or status_name in _PENDING_LEAVE_STATUS_NAMES:
+            pending_count += 1
+    return {
+        "pending_count": pending_count,
+        "status_counts": status_counts,
+    }
+
+
 def _fetch_with_cache(
     cache_key: str,
     ttl_seconds: int,
@@ -222,7 +479,7 @@ def _fetch_with_cache(
                 "warning": f"{exc} 当前返回的是本地历史缓存数据。",
                 "data": cached_data,
             }
-        return _error_response(exc)
+        return _error_payload(exc)
     except WyuJwxtError as exc:
         if cached_data is not None:
             return {
@@ -231,26 +488,21 @@ def _fetch_with_cache(
                 "warning": f"实时查询失败（{exc}），当前返回的是本地历史缓存数据。",
                 "data": cached_data,
             }
-        return _error_response(exc)
+        return _error_payload(exc)
 
 
 @mcp.tool()
-def start_login() -> list[types.TextContent | types.ImageContent]:
+def start_login() -> types.CallToolResult:
     """发起两步对话式登录：向教务系统申请临时会话并拉取 4 位图形验证码图片。
 
-    适用于 Muse 等云端主机或无桌面环境（无法打开本地 Web 登录页的场景）。
-    返回内容同时包含验证码图片（ImageContent）以及本地临时图片路径（供不自动渲染
-    ImageContent 的客户端直接把图片发给用户查看）。临时会话有效期 3 分钟。
+    适用于云端主机与本地桌面环境。返回结果同时包含结构化字段（structuredContent）、
+    验证码图片（ImageContent）以及本地临时图片路径（供不自动渲染 ImageContent 的客户端展示）。
+    临时会话有效期 3 分钟；重新发起登录或登录成功后会自动清理旧的临时验证码文件。
     """
     try:
         info = _login_manager.start_login()
     except WyuJwxtError as exc:
-        return [
-            types.TextContent(
-                type="text",
-                text=json.dumps(_error_response(exc, include_ok=True), ensure_ascii=False),
-            )
-        ]
+        return _error_tool_result(exc, include_ok=True)
 
     if info["has_saved_credentials"]:
         next_step = (
@@ -276,17 +528,16 @@ def start_login() -> list[types.TextContent | types.ImageContent]:
         "next_step": next_step,
     }
     encoded_image = base64.b64encode(info["image_bytes"]).decode("ascii")
-    return [
-        types.TextContent(
-            type="text",
-            text=json.dumps(payload, ensure_ascii=False),
-        ),
-        types.ImageContent(
-            type="image",
-            data=encoded_image,
-            mimeType=info["mime_type"],
-        ),
-    ]
+    return _tool_ok_result(
+        payload,
+        extra_content=[
+            types.ImageContent(
+                type="image",
+                data=encoded_image,
+                mimeType=info["mime_type"],
+            )
+        ],
+    )
 
 
 @mcp.tool()
@@ -296,7 +547,7 @@ def complete_login(
     username: str | None = None,
     password: str | None = None,
     save_credentials: bool = False,
-) -> dict[str, Any]:
+) -> types.CallToolResult:
     """提交 4 位验证码完成两步登录，并将登录态同步到本地会话文件。
 
     若环境变量（WYU_USERNAME / WYU_PASSWORD）或 ~/.wyu-jwxt/.env 中已保存凭据，
@@ -310,7 +561,7 @@ def complete_login(
         save_credentials: 登录成功后是否将学号和密码写入 ~/.wyu-jwxt/.env（0600 权限）以便后续免密重登，默认 False。
     """
     try:
-        return _login_manager.complete_login(
+        result = _login_manager.complete_login(
             login_id=login_id,
             verify_code=verify_code,
             username=username,
@@ -318,61 +569,40 @@ def complete_login(
             save_credentials=save_credentials,
         )
     except (ValueError, WyuJwxtError) as exc:
-        return _error_response(exc, include_ok=True)
+        return _error_tool_result(exc, include_ok=True)
 
-
-@mcp.tool()
-def set_session_cookie(cookie: str) -> dict[str, Any]:
-    """导入并验证五邑大学教务系统（jxgl.wyu.edu.cn）的浏览器 Cookie。
-
-    安全提示：通过聊天框直接传递 Cookie 会留在对话记录中。
-    更推荐使用 `wyu-login --web` 登录，或将 Cookie 写入本地临时文件后调用
-    `import_session_cookie_file` 导入。
-
-    Args:
-        cookie: 完整 Cookie 字符串（如 "JSESSIONID=xxx; ..."）或单独的 JSESSIONID 值。
-    """
-    try:
-        parsed = _client.save_cookie_string(cookie)
-    except WyuJwxtError as exc:
-        return {"ok": False, "error": str(exc)}
-
-    return _session_save_response(
-        parsed,
-        security_note=(
-            "Cookie 已保存到本地会话文件。请注意通过聊天传入的 Cookie 可能留存在对话历史中，"
-            "建议下次优先使用 wyu-login --web 或 import_session_cookie_file。"
-        ),
-    )
-
-
-@mcp.tool()
-def import_session_cookie_file(file_path: str, delete_after: bool = False) -> dict[str, Any]:
-    """从本地文本文件读取并导入五邑大学教务系统 Cookie（避免 Cookie 留在聊天记录中）。
-
-    Args:
-        file_path: 包含 Cookie 字符串（或 JSESSIONID）的本地文本文件路径。
-        delete_after: 导入成功后是否自动删除该临时文件，默认 False。
-    """
-    try:
-        parsed = _client.import_cookie_file(Path(file_path).expanduser(), delete_after=delete_after)
-    except WyuJwxtError as exc:
-        return {"ok": False, "error": str(exc)}
-
-    return _session_save_response(parsed, deleted_source_file=delete_after)
+    if not result.get("ok"):
+        return _tool_error_result(result)
+    return _tool_ok_result(result)
 
 
 @mcp.tool()
 def check_login_status() -> dict[str, Any]:
-    """检查当前保存的五邑大学教务系统会话是否仍然有效。"""
+    """检查当前保存的五邑大学教务系统会话是否仍然有效，并返回会话活跃时长与过期预警信息。"""
     return _client.check_session()
+
+
+@mcp.tool()
+def keep_session_alive() -> types.CallToolResult:
+    """轻量心跳保活：向教务系统发送一次欢迎页验证请求以刷新服务端会话活跃时间。"""
+    status = _client.check_session()
+    if not status.get("logged_in"):
+        return _tool_error_result(
+            {
+                "ok": False,
+                "error": status.get("reason") or "教务系统登录态已失效，请重新登录。",
+                "error_type": "session_expired",
+                **status,
+            }
+        )
+    return _tool_ok_result({"ok": True, **status})
 
 
 @mcp.tool()
 def clear_session(
     also_clear_cache: bool = False,
     also_clear_saved_credentials: bool = False,
-) -> dict[str, Any]:
+) -> types.CallToolResult:
     """清除本地保存的教务系统登录态 Cookie（退出登录）。
 
     Args:
@@ -382,19 +612,21 @@ def clear_session(
     try:
         removed = _client.clear_session()
     except WyuJwxtError as exc:
-        return {"ok": False, "error": str(exc)}
+        return _error_tool_result(exc, include_ok=True)
 
     deleted_cache = _cache.clear() if also_clear_cache else 0
     cleared_creds = (
         clear_dotenv_credentials(DATA_DIR / ".env") if also_clear_saved_credentials else False
     )
-    return {
-        "ok": True,
-        "session_removed": removed,
-        "cache_cleared": also_clear_cache,
-        "deleted_cache_entries": deleted_cache,
-        "credentials_cleared": cleared_creds,
-    }
+    return _tool_ok_result(
+        {
+            "ok": True,
+            "session_removed": removed,
+            "cache_cleared": also_clear_cache,
+            "deleted_cache_entries": deleted_cache,
+            "credentials_cleared": cleared_creds,
+        }
+    )
 
 
 @mcp.tool()
@@ -403,8 +635,8 @@ def get_schedule(
     semester: int,
     week: int | None = None,
     force_refresh: bool = False,
-) -> dict[str, Any]:
-    """获取五邑大学个人课表。
+) -> types.CallToolResult:
+    """获取五邑大学个人课表（含学期起始日、当前周次、具体上课日期与时间冲突检测）。
 
     Args:
         academic_year: 学年起始年份，例如 2025-2026 学年传 2025，2026-2027 学年传 2026。
@@ -412,26 +644,61 @@ def get_schedule(
         week: 可选，指定第几周（如 12）；不传则返回整学期课表。
         force_refresh: 是否跳过本地缓存强制从教务系统刷新，默认 False。
     """
+    try:
+        xnxqdm = build_term_code(academic_year, semester)
+    except ValueError as exc:
+        return _error_tool_result(exc)
+
     suffix = f"w{week}" if week is not None else "all"
     cache_key = f"schedule:{academic_year}:{semester}:{suffix}"
+    term_start_cache_key = f"term_start_date:{xnxqdm}"
+
+    cached_term_start, _, _ = _cache.get(term_start_cache_key, TERM_START_TTL)
+    env_term_start = resolve_env_term_start_date(xnxqdm)
+    effective_cached_start = env_term_start or (
+        str(cached_term_start) if isinstance(cached_term_start, str) and cached_term_start else None
+    )
 
     def _fetch() -> list[dict[str, Any]]:
-        courses = _client.get_schedule(academic_year, semester, week=week)
+        courses, detected_start = _client.get_schedule_with_meta(
+            academic_year,
+            semester,
+            week=week,
+            cached_term_start_date=effective_cached_start,
+        )
+        if detected_start:
+            _cache.set(term_start_cache_key, detected_start)
         courses.sort(key=lambda c: (c.weekday, c.start_time, c.name))
         return [c.model_dump() for c in courses]
 
     res = _fetch_with_cache(cache_key, SCHEDULE_TTL, force_refresh, _fetch)
     if "error" in res:
-        return res
+        return _tool_error_result(res)
 
-    courses_data: list[dict[str, Any]] = res["data"]
-    return {
-        "term": f"{academic_year}-{academic_year + 1}-{semester}",
-        "week_filter": week,
-        "count": len(courses_data),
-        **_cache_meta(res),
-        "courses": courses_data,
-    }
+    latest_cached_start, _, _ = _cache.get(term_start_cache_key, TERM_START_TTL)
+    term_start_date = env_term_start or (
+        str(latest_cached_start)
+        if isinstance(latest_cached_start, str) and latest_cached_start
+        else effective_cached_start
+    )
+
+    today_date = date.today()
+    courses_data = _attach_course_dates(res["data"], term_start_date, week)
+    conflicts = _detect_schedule_conflicts(courses_data, week)
+    return _tool_ok_result(
+        {
+            "term": f"{academic_year}-{academic_year + 1}-{semester}",
+            "term_start_date": term_start_date,
+            "today": today_date.isoformat(),
+            "current_week": _compute_current_week(term_start_date, today_date),
+            "week_filter": week,
+            "count": len(courses_data),
+            "conflict_count": len(conflicts),
+            "conflicts": conflicts,
+            **_cache_meta(res),
+            "courses": courses_data,
+        }
+    )
 
 
 @mcp.tool()
@@ -439,8 +706,8 @@ def get_grades(
     academic_year: int | None = None,
     semester: int | None = None,
     force_refresh: bool = False,
-) -> dict[str, Any]:
-    """获取五邑大学课程成绩及学分/加权均分统计。
+) -> types.CallToolResult:
+    """获取五邑大学课程成绩、学分/加权均分统计，以及相对上次缓存的新增/变动成绩。
 
     Args:
         academic_year: 可选，学年起始年份（如 2025）；与 semester 同时省略表示查询全部学期成绩。
@@ -448,28 +715,65 @@ def get_grades(
         force_refresh: 是否跳过本地缓存强制从教务系统刷新，默认 False。
     """
     if (academic_year is None) != (semester is None):
-        return {
-            "error": "academic_year 和 semester 必须同时提供，或同时省略以查询全部学期。",
-            "error_type": "invalid_arguments",
-        }
+        return _tool_error_result(
+            {
+                "error": "academic_year 和 semester 必须同时提供，或同时省略以查询全部学期。",
+                "error_type": "invalid_arguments",
+            }
+        )
 
     scope = f"{academic_year}:{semester}" if academic_year is not None else "all"
     cache_key = f"grades:{scope}"
+    prev_cached, _, _ = _cache.get(cache_key, GRADES_TTL)
 
     def _fetch() -> list[dict[str, Any]]:
         return [g.model_dump() for g in _client.get_grades(academic_year, semester)]
 
     res = _fetch_with_cache(cache_key, GRADES_TTL, force_refresh, _fetch)
     if "error" in res:
-        return res
+        return _tool_error_result(res)
 
     grades_data: list[dict[str, Any]] = res["data"]
-    return {
-        "scope": f"{academic_year}-{academic_year + 1}-{semester}" if academic_year is not None else "全部学期",
-        "summary": _summarize_grades(grades_data),
-        **_cache_meta(res),
-        "grades": grades_data,
-    }
+    changes = (
+        _diff_grades(prev_cached, grades_data)
+        if res["source"] == "live" and isinstance(prev_cached, list)
+        else None
+    )
+    return _tool_ok_result(
+        {
+            "scope": f"{academic_year}-{academic_year + 1}-{semester}" if academic_year is not None else "全部学期",
+            "summary": _summarize_grades(grades_data),
+            "changes": changes,
+            **_cache_meta(res),
+            "grades": grades_data,
+        }
+    )
+
+
+@mcp.tool()
+def get_fitness_scores(force_refresh: bool = False) -> types.CallToolResult:
+    """获取五邑大学学生体质健康测试成绩（已严格过滤身份证号、手机号、家庭住址等隐私字段）。
+
+    Args:
+        force_refresh: 是否跳过本地缓存强制从教务系统刷新，默认 False。
+    """
+    cache_key = "fitness_scores"
+
+    def _fetch() -> list[dict[str, Any]]:
+        return [item.model_dump() for item in _client.get_fitness_scores()]
+
+    res = _fetch_with_cache(cache_key, FITNESS_TTL, force_refresh, _fetch)
+    if "error" in res:
+        return _tool_error_result(res)
+
+    records: list[dict[str, Any]] = res["data"]
+    return _tool_ok_result(
+        {
+            "count": len(records),
+            **_cache_meta(res),
+            "records": records,
+        }
+    )
 
 
 @mcp.tool()
@@ -477,14 +781,19 @@ def get_exams(
     academic_year: int,
     semester: int,
     force_refresh: bool = False,
-) -> dict[str, Any]:
-    """获取五邑大学指定学期的考试安排。
+) -> types.CallToolResult:
+    """获取五邑大学指定学期的考试安排（自动附带距今倒计时天数 days_until 与状态）。
 
     Args:
         academic_year: 学年起始年份，例如 2025-2026 学年传 2025，2026-2027 学年传 2026。
         semester: 学期编号，1 表示第一学期（秋季），2 表示第二学期（春季）。
         force_refresh: 是否跳过本地缓存强制从教务系统刷新，默认 False。
     """
+    try:
+        build_term_code(academic_year, semester)
+    except ValueError as exc:
+        return _error_tool_result(exc)
+
     cache_key = f"exams:{academic_year}:{semester}"
 
     def _fetch() -> list[dict[str, Any]]:
@@ -494,22 +803,26 @@ def get_exams(
 
     res = _fetch_with_cache(cache_key, EXAMS_TTL, force_refresh, _fetch)
     if "error" in res:
-        return res
+        return _tool_error_result(res)
 
-    exams_data: list[dict[str, Any]] = res["data"]
-    return {
-        "term": f"{academic_year}-{academic_year + 1}-{semester}",
-        "count": len(exams_data),
-        **_cache_meta(res),
-        "exams": exams_data,
-    }
+    today_date = date.today()
+    exams_data = _enrich_exams_with_countdown(res["data"], today_date)
+    return _tool_ok_result(
+        {
+            "term": f"{academic_year}-{academic_year + 1}-{semester}",
+            "today": today_date.isoformat(),
+            "count": len(exams_data),
+            **_cache_meta(res),
+            "exams": exams_data,
+        }
+    )
 
 
 @mcp.tool()
 def get_student_info(
     include_sensitive: bool = False,
     force_refresh: bool = False,
-) -> dict[str, Any]:
+) -> types.CallToolResult:
     """获取五邑大学个人学籍卡片信息（默认脱敏，且本地缓存仅保存脱敏版本）。
 
     Args:
@@ -519,35 +832,41 @@ def get_student_info(
     """
     if include_sensitive:
         if not ALLOW_SENSITIVE_INFO:
-            return {
-                "error": (
-                    "出于隐私保护，默认禁止返回未脱敏的身份证号、手机号、考生号和家庭住址。"
-                    "如确需查看，请在服务端显式设置环境变量 WYU_ALLOW_SENSITIVE_INFO=true。"
-                ),
-                "error_type": "permission_denied",
-            }
+            return _tool_error_result(
+                {
+                    "error": (
+                        "出于隐私保护，默认禁止返回未脱敏的身份证号、手机号、考生号和家庭住址。"
+                        "如确需查看，请在服务端显式设置环境变量 WYU_ALLOW_SENSITIVE_INFO=true。"
+                    ),
+                    "error_type": "permission_denied",
+                }
+            )
         try:
             info = _client.get_student_info()
             _cache.set("student_info_masked", info.to_output_dict(include_sensitive=False))
-            return {
-                "source": "live",
-                "cache_age_seconds": 0,
-                "student_info": info.to_output_dict(include_sensitive=True),
-            }
+            return _tool_ok_result(
+                {
+                    "source": "live",
+                    "cache_age_seconds": 0,
+                    "student_info": info.to_output_dict(include_sensitive=True),
+                }
+            )
         except (SessionExpiredError, WyuJwxtError) as exc:
-            return _error_response(exc)
+            return _error_tool_result(exc)
 
     def _fetch_masked() -> dict[str, Any]:
         return _client.get_student_info().to_output_dict(include_sensitive=False)
 
     res = _fetch_with_cache("student_info_masked", INFO_TTL, force_refresh, _fetch_masked)
     if "error" in res:
-        return res
+        return _tool_error_result(res)
 
-    return {
-        **_cache_meta(res),
-        "student_info": res["data"],
-    }
+    return _tool_ok_result(
+        {
+            **_cache_meta(res),
+            "student_info": res["data"],
+        }
+    )
 
 
 @mcp.tool()
@@ -555,12 +874,12 @@ def get_leave_applications(
     page: int = 1,
     page_size: int = 20,
     force_refresh: bool = False,
-) -> dict[str, Any]:
-    """查询五邑大学学生请假申请记录列表及审核状态。
+) -> types.CallToolResult:
+    """查询五邑大学学生请假申请记录列表及审核状态汇总。
 
     Args:
         page: 页码，从 1 开始，默认 1。
-        page_size: 每页条数（1~300），默认 20。
+        page_size: 每页条数（1~300），默认 20；小于 10 时自动执行精确虚拟分页。
         force_refresh: 是否跳过本地缓存强制从教务系统刷新，默认 False。
     """
     cache_key = f"leave:p{page}:r{page_size}"
@@ -575,25 +894,28 @@ def get_leave_applications(
     try:
         res = _fetch_with_cache(cache_key, LEAVE_TTL, force_refresh, _fetch)
     except ValueError as exc:
-        return _error_response(exc)
+        return _error_tool_result(exc)
 
     if "error" in res:
-        return res
+        return _tool_error_result(res)
 
     payload: dict[str, Any] = res["data"]
     items_data: list[dict[str, Any]] = payload.get("items", [])
-    return {
-        "page": page,
-        "page_size": page_size,
-        "total": payload.get("total", len(items_data)),
-        "count": len(items_data),
-        **_cache_meta(res),
-        "applications": items_data,
-    }
+    return _tool_ok_result(
+        {
+            "page": page,
+            "page_size": page_size,
+            "total": payload.get("total", len(items_data)),
+            "count": len(items_data),
+            "summary": _summarize_leaves(items_data),
+            **_cache_meta(res),
+            "applications": items_data,
+        }
+    )
 
 
 @mcp.tool()
-def search_leave_teachers(query: str = "") -> dict[str, Any]:
+def search_leave_teachers(query: str = "") -> types.CallToolResult:
     """搜索带队教师代码与姓名（仅在申请'竞训'类型请假时需要使用）。
 
     Args:
@@ -601,9 +923,9 @@ def search_leave_teachers(query: str = "") -> dict[str, Any]:
     """
     try:
         teachers = _client.search_teachers(query=query)
-        return {"ok": True, "count": len(teachers), "teachers": teachers}
+        return _tool_ok_result({"ok": True, "count": len(teachers), "teachers": teachers})
     except (SessionExpiredError, WyuJwxtError) as exc:
-        return _error_response(exc, include_ok=True)
+        return _error_tool_result(exc, include_ok=True)
 
 
 def apply_leave(
@@ -618,7 +940,7 @@ def apply_leave(
     teacher_code: str = "",
     attachment_path: str | None = None,
     allow_duplicate: bool = False,
-) -> dict[str, Any]:
+) -> types.CallToolResult:
     """提交五邑大学学生请假申请（对应教务系统“增加学生请假申请”表单）。
 
     需要设置环境变量 WYU_ENABLE_WRITE=true 才会向 MCP 客户端暴露此写工具。
@@ -651,9 +973,9 @@ def apply_leave(
             allow_duplicate=allow_duplicate,
         )
         _cache.clear()
-        return res
+        return _tool_ok_result(res)
     except (ValueError, SessionExpiredError, WyuJwxtError) as exc:
-        return _error_response(exc, include_ok=True)
+        return _error_tool_result(exc, include_ok=True)
 
 
 if ENABLE_WRITE:

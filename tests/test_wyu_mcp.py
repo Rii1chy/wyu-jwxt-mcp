@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import httpx
+import mcp.types as types
 import pytest
 
+import wyu_mcp.server as server_mod
 from wyu_mcp import get_data_dir
 from wyu_mcp.auth import (
     PendingLoginManager,
     clear_dotenv_credentials,
+    encrypt_password,
     load_dotenv_file,
     save_dotenv_credentials,
 )
@@ -27,13 +31,19 @@ from wyu_mcp.client import (
     create_http_client,
     normalize_leave_type,
     parse_cookie_string,
+    sanitize_no_proxy,
     validate_base_url,
 )
-from wyu_mcp.login_cli import encrypt_password
-from wyu_mcp.models import Course, Exam, Grade, LeaveApplication, StudentInfo
+from wyu_mcp.models import Course, Exam, FitnessScore, Grade, LeaveApplication, StudentInfo
 from wyu_mcp.server import (
     BearerAuthMiddleware,
+    _attach_course_dates,
+    _compute_current_week,
+    _detect_schedule_conflicts,
+    _diff_grades,
+    _enrich_exams_with_countdown,
     _summarize_grades,
+    _summarize_leaves,
     build_http_app,
     is_loopback_host,
 )
@@ -179,15 +189,11 @@ def test_extract_schedule_date_range_from_html() -> None:
     assert _extract_schedule_date_range_from_html("<html>no dates</html>") is None
 
 
-def test_import_cookie_file_and_clear_session(tmp_path: Path) -> None:
+def test_save_cookie_and_clear_session(tmp_path: Path) -> None:
     session_file = tmp_path / ".session.json"
-    cookie_src = tmp_path / "cookie.txt"
-    cookie_src.write_text("JSESSIONID=FAKE_TOKEN_123", encoding="utf-8")
-
     client = WyuJwxtClient(session_file=session_file, base_url=DEFAULT_BASE_URL)
-    parsed = client.import_cookie_file(cookie_src, delete_after=True)
+    parsed = client.save_cookie_string("JSESSIONID=FAKE_TOKEN_123")
     assert parsed == {"JSESSIONID": "FAKE_TOKEN_123"}
-    assert not cookie_src.exists()
     assert session_file.exists()
 
     assert client.clear_session() is True
@@ -353,16 +359,29 @@ def test_data_dir_and_encrypt_password(monkeypatch: pytest.MonkeyPatch, tmp_path
 def test_create_http_client_handles_bracketed_ipv6_no_proxy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,[::1],[fd00::]/8")
-    monkeypatch.setenv("no_proxy", "localhost,[::1]")
+    assert sanitize_no_proxy("localhost,127.0.0.1,[::1],[fd00::]/8,.local") == "localhost,127.0.0.1,.local"
+
+    raw_no_proxy = "localhost,127.0.0.1,[::1],[fd00::]/8"
+    monkeypatch.setenv("NO_PROXY", raw_no_proxy)
+    monkeypatch.setenv("no_proxy", raw_no_proxy)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
     monkeypatch.delenv("WYU_TRUST_ENV", raising=False)
 
+    # Default trust_env=True sanitizes NO_PROXY while keeping proxy env active
+    with create_http_client(DEFAULT_BASE_URL) as client:
+        assert client._trust_env is True
+        proxy_urls = [
+            str(getattr(getattr(m, "_pool", None), "_proxy_url", ""))
+            for m in client._mounts.values()
+        ]
+        assert any("127.0.0.1" in u and "7890" in u for u in proxy_urls)
+    # Original process env is restored untouched
+    assert httpx._utils.os.environ["NO_PROXY"] == raw_no_proxy
+
+    # Explicit opt-out disables trust_env
+    monkeypatch.setenv("WYU_TRUST_ENV", "false")
     with create_http_client(DEFAULT_BASE_URL) as client:
         assert client._trust_env is False
-
-    monkeypatch.setenv("WYU_TRUST_ENV", "true")
-    with create_http_client(DEFAULT_BASE_URL) as client:
-        assert client is not None
 
 
 def test_two_step_pending_login_and_saved_dotenv_credentials(
@@ -486,3 +505,318 @@ def test_two_step_pending_login_and_saved_dotenv_credentials(
     assert "WYU_USERNAME" not in after_clear
     assert "WYU_PASSWORD" not in after_clear
     assert after_clear["WYU_BASE_URL"] == "https://jxgl.wyu.edu.cn"
+
+
+def test_start_login_retries_on_disconnect_and_cleans_old_captcha(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("wyu_mcp.auth._START_LOGIN_BACKOFFS", (0.0, 0.0))
+    png_bytes = b"\x89PNG\r\n\x1a\nretry-captcha"
+    attempts = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            attempts["count"] += 1
+            if attempts["count"] <= 2:
+                raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+            return httpx.Response(200, text="<html>login</html>", headers={"Set-Cookie": "JSESSIONID=RETRYOK"})
+        if request.url.path == "/yzm":
+            return httpx.Response(200, content=png_bytes, headers={"Content-Type": "image/png"})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    client = WyuJwxtClient(session_file=tmp_path / ".session.json", base_url=DEFAULT_BASE_URL, transport=transport)
+    manager = PendingLoginManager(data_dir=tmp_path, client=client, base_url=DEFAULT_BASE_URL, transport=transport)
+
+    first = manager.start_login()
+    assert attempts["count"] == 3
+    first_cap = Path(first["captcha_path"])
+    assert first_cap.exists()
+
+    # Calling start_login again immediately deletes the old captcha file and pending record
+    second = manager.start_login()
+    second_cap = Path(second["captcha_path"])
+    assert not first_cap.exists()
+    assert second_cap.exists()
+    assert list(tmp_path.glob(".captcha_*")) == [second_cap]
+
+
+def test_leave_virtual_pagination(tmp_path: Path) -> None:
+    session_file = tmp_path / ".session.json"
+    session_file.write_text(
+        json.dumps({"base_url": DEFAULT_BASE_URL, "cookies": {"JSESSIONID": "OK"}}),
+        encoding="utf-8",
+    )
+    all_rows = [
+        {
+            "sqdm": f"SQ{i:03d}",
+            "qjlxdm": "01",
+            "qsrq": "2026-10-01",
+            "qsjcdm": "01",
+            "jsrq": "2026-10-01",
+            "jsjcdm": "02",
+            "shztdm": "2" if i > 1 else "1",
+        }
+        for i in range(1, 23)
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/student/xsqjsq":
+            return httpx.Response(200, text="<html>leave</html>")
+        if request.url.path == "/new/student/xsqjsq/datas":
+            from urllib.parse import parse_qs
+
+            form = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
+            page = int(form["page"])
+            # Simulate WYU backend enforcing minimum 10 rows per page
+            rows_per_page = max(10, int(form["rows"]))
+            start = (page - 1) * rows_per_page
+            return httpx.Response(
+                200,
+                json={"total": len(all_rows), "rows": all_rows[start : start + rows_per_page]},
+            )
+        return httpx.Response(404)
+
+    client = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+
+    p1, total1 = client.get_leave_applications(page=1, page_size=5)
+    assert total1 == 22
+    assert [a.application_id for a in p1] == ["SQ001", "SQ002", "SQ003", "SQ004", "SQ005"]
+
+    p2, total2 = client.get_leave_applications(page=2, page_size=5)
+    assert total2 == 22
+    assert [a.application_id for a in p2] == ["SQ006", "SQ007", "SQ008", "SQ009", "SQ010"]
+
+    # Cross server page boundary (items 8..14)
+    p_cross, total_cross = client.get_leave_applications(page=2, page_size=7)
+    assert total_cross == 22
+    assert [a.application_id for a in p_cross] == [
+        "SQ008", "SQ009", "SQ010", "SQ011", "SQ012", "SQ013", "SQ014",
+    ]
+
+
+def test_fitness_scores_parsing_and_pii_filtering() -> None:
+    raw_male = {
+        "xnxqdm": "202601",
+        "xnxqmc": "2026-2027-1",
+        "xbdm": "1",
+        "zf": "70.7",
+        "dj": "及格",
+        "cjbzmc": "无",
+        "fjf": "0",
+        "sg": "175.9",
+        "tz": "65.6",
+        "tzpf": "100",
+        "tzdj": "正常",
+        "fhl": "3623",
+        "fhlpf": "66",
+        "fhldj": "及格",
+        "wsm": "7.0",
+        "wsmpf": "80",
+        "wsmdj": "良好",
+        "ldty": "225",
+        "ldtypf": "66",
+        "ldtydj": "及格",
+        "zwtqq": "13.1",
+        "zwtqqpf": "72",
+        "zwtqqdj": "及格",
+        "yqmorbbm": "268",
+        "yqmorbbmpf": "62",
+        "yqmorbbmdj": "及格",
+        "ytxsorywqz": "8",
+        "ytxsorywqzpf": "40",
+        "ytxsorywqzdj": "不及格",
+        # Sensitive PII fields that MUST be stripped
+        "sfzh": "440700200501011234",
+        "dh": "13800138000",
+        "jtdz": "广东省江门市某小区1栋",
+        "csrq": "2005-01-01",
+        "xsbh": "3123000001",
+        "xsxm": "张三",
+    }
+    score = FitnessScore.from_raw(raw_male)
+    dumped = score.model_dump()
+    assert dumped["term"] == "2026-2027-1"
+    assert dumped["total_score"] == 70.7
+    assert dumped["grade_level"] == "及格"
+    assert dumped["endurance_run_item"] == "1000米跑"
+    assert dumped["strength_item"] == "引体向上"
+    serialized = json.dumps(dumped, ensure_ascii=False)
+    for secret in ("440700200501011234", "13800138000", "某小区", "2005-01-01", "3123000001", "张三"):
+        assert secret not in serialized
+
+
+def test_schedule_dates_and_conflict_detection(tmp_path: Path) -> None:
+    session_file = tmp_path / ".session.json"
+    session_file.write_text(
+        json.dumps({"base_url": DEFAULT_BASE_URL, "cookies": {"JSESSIONID": "OK"}}),
+        encoding="utf-8",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/student/xsgrkb/main.page":
+            return httpx.Response(200, text="<html>schedule</html>")
+        if request.url.path == "/new/student/xsgrkb/getCalendarWeekDatas":
+            from urllib.parse import parse_qs
+
+            form = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
+            zc = form.get("zc", "")
+            if zc == "":
+                # Full-term query has qsrq=None, triggering week probe
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "kcmc": "管理运筹学",
+                                "teaxms": "李老师",
+                                "jxcdmc": "北主楼1104",
+                                "qssj": "10:10",
+                                "jssj": "11:50",
+                                "jsxq": "4",  # Wednesday (ISO 3)
+                                "zc": "1-16",
+                                "qsrq": None,
+                            },
+                            {
+                                "kcmc": "选修实验课",
+                                "teaxms": "王老师",
+                                "jxcdmc": "实验楼202",
+                                "qssj": "10:10",
+                                "jssj": "11:50",
+                                "jsxq": "4",  # Wednesday (ISO 3)
+                                "zc": "15-16",
+                                "qsrq": None,
+                            },
+                        ]
+                    },
+                )
+            # Single-week probe returns exact qsrq
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "kcmc": "管理运筹学",
+                            "jsxq": "4",
+                            "zc": "1-16",
+                            "qsrq": "2026-09-02",  # Week 1 Wednesday -> Week 1 Monday is 2026-08-31
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    client = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+    courses, term_start = client.get_schedule_with_meta(2026, 1, week=None)
+    assert term_start == "2026-08-31"
+    assert _compute_current_week(term_start, date(2026, 12, 16)) == 16
+
+    dumped = [c.model_dump() for c in courses]
+    enriched = _attach_course_dates(dumped, term_start, week_filter=16)
+    assert enriched[0]["date"] == "2026-12-16"
+
+    conflicts = _detect_schedule_conflicts(dumped, week_filter=None)
+    assert len(conflicts) == 1
+    assert conflicts[0]["weekday"] == 3
+    assert conflicts[0]["overlap_weeks"] == [15, 16]
+    assert conflicts[0]["overlap_time"] == "10:10-11:50"
+
+
+def test_grade_diff_exam_countdown_and_leave_summary() -> None:
+    prev = [
+        {"term": "2026-2027-1", "course_code": "C01", "course_name": "运筹学", "score": "85", "gpa": 3.5, "credit": 3.0, "exam_type": "正常考试"},
+    ]
+    curr = [
+        {"term": "2026-2027-1", "course_code": "C01", "course_name": "运筹学", "score": "88", "gpa": 3.8, "credit": 3.0, "exam_type": "正常考试"},
+        {"term": "2026-2027-1", "course_code": "C02", "course_name": "操作系统", "score": "92", "gpa": 4.2, "credit": 3.5, "exam_type": "正常考试"},
+    ]
+    diff = _diff_grades(prev, curr)
+    assert diff["has_changes"] is True
+    assert diff["added_count"] == 1
+    assert diff["updated_count"] == 1
+    assert diff["added"][0]["course_name"] == "操作系统"
+    assert diff["updated"][0]["previous"]["score"] == "85"
+    assert diff["updated"][0]["current"]["score"] == "88"
+
+    exams = _enrich_exams_with_countdown(
+        [
+            {"course_name": "A", "date": "2026-12-15"},
+            {"course_name": "B", "date": "2026-12-16"},
+            {"course_name": "C", "date": "2026-12-20"},
+        ],
+        today_date=date(2026, 12, 16),
+    )
+    assert [(e["days_until"], e["status"]) for e in exams] == [
+        (-1, "finished"),
+        (0, "today"),
+        (4, "upcoming"),
+    ]
+
+    leave_summary = _summarize_leaves(
+        [
+            {"audit_status_code": "1", "audit_status": "未审核"},
+            {"audit_status_code": "2", "audit_status": "审核通过"},
+            {"audit_status_code": "2", "audit_status": "审核通过"},
+        ]
+    )
+    assert leave_summary["pending_count"] == 1
+    assert leave_summary["status_counts"] == {"未审核": 1, "审核通过": 2}
+
+
+def test_mcp_tools_structured_output_and_is_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    png_bytes = b"\x89PNG\r\n\x1a\nmcp-test"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(200, text="<html>login</html>", headers={"Set-Cookie": "JSESSIONID=PRE"})
+        if request.url.path == "/yzm":
+            return httpx.Response(200, content=png_bytes, headers={"Content-Type": "image/png"})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    test_client = WyuJwxtClient(session_file=tmp_path / ".session.json", base_url=DEFAULT_BASE_URL, transport=transport)
+    test_cache = LocalCache(db_path=tmp_path / ".cache.db")
+    test_mgr = PendingLoginManager(data_dir=tmp_path, client=test_client, base_url=DEFAULT_BASE_URL, transport=transport)
+
+    monkeypatch.setattr(server_mod, "_client", test_client)
+    monkeypatch.setattr(server_mod, "_cache", test_cache)
+    monkeypatch.setattr(server_mod, "_login_manager", test_mgr)
+
+    # 1. start_login has structured_content + ImageContent + is_error=False
+    login_res = asyncio.run(server_mod.mcp.call_tool("start_login", {}))
+    assert isinstance(login_res, types.CallToolResult)
+    assert login_res.is_error is False
+    assert isinstance(login_res.structured_content, dict)
+    assert login_res.structured_content["ok"] is True
+    assert login_res.structured_content["login_id"]
+    assert any(isinstance(block, types.ImageContent) for block in login_res.content)
+
+    # 2. Business errors set is_error=True
+    bad_grades = asyncio.run(server_mod.mcp.call_tool("get_grades", {"academic_year": 2026}))
+    assert bad_grades.is_error is True
+    assert bad_grades.structured_content["error_type"] == "invalid_arguments"
+
+    denied = asyncio.run(server_mod.mcp.call_tool("get_student_info", {"include_sensitive": True}))
+    assert denied.is_error is True
+    assert denied.structured_content["error_type"] == "permission_denied"
+
+    ka_fail = asyncio.run(server_mod.mcp.call_tool("keep_session_alive", {}))
+    assert ka_fail.is_error is True
+    assert ka_fail.structured_content["error_type"] == "session_expired"
+
+    # 3. check_login_status when logged out is normal query (is_error=False) with updated prompt
+    status_res = asyncio.run(server_mod.mcp.call_tool("check_login_status", {}))
+    assert status_res.is_error is False
+    assert status_res.structured_content["logged_in"] is False
+    assert "start_login" in status_res.structured_content["reason"]
+    assert "set_session_cookie" not in status_res.structured_content["reason"]
