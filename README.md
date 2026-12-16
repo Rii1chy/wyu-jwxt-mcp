@@ -38,11 +38,11 @@
 
 ### 方式 1：发给豆包工作版 / AI 助手“一句话自动安装”（推荐）
 
-将下面这段指令直接复制发给 **豆包工作版（本地电脑模式）**、**Antigravity**、**Claude Code** 或 **Cursor**，AI 会自动读取 [`INSTALL.md`](./INSTALL.md) 完成安装、自检并把配置填法发给你：
+将下面这段指令直接复制发给 **豆包工作版**、**Antigravity**、**Claude Code** 或 **Cursor**，AI 会自动读取 [`INSTALL.md`](./INSTALL.md) 完成安装、介绍主要功能并引导你登录：
 
 ```text
-请帮我安装五邑大学教务系统 MCP（wyu-jwxt-mcp）：
-读取 https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/INSTALL.md 并严格按其中步骤在当前电脑完成安装与自检，完成后把配置豆包工作版「连接器」所需的命令路径和步骤发给我。
+请帮我安装五邑大学教务系统助手（wyu-jwxt-mcp）：
+读取 https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/INSTALL.md 并严格按其中步骤与回复规范完成安装，安装好后用通俗简洁的语言介绍一下功能并引导我登录。
 ```
 
 ### 方式 2：终端一行命令一键安装

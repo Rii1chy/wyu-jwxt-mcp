@@ -113,8 +113,11 @@ mcp = MCPServer(
         "支持课表（含学期起始日/当前周次/课程日期与时间冲突检测）、课程成绩（含变动检测）、"
         "体测成绩、考试安排（含倒计时）、学籍信息（默认脱敏）、请假记录（含待审核汇总）及会话保活。"
         "登录统一采用两步对话式登录：先调用 `start_login` 获取 4 位图形验证码图片，引导用户回复验证码后"
-        "调用 `complete_login` 完成登录（首次登录可传入学号/密码并设置 save_credentials=true 保存到 "
-        "~/.wyu-jwxt/.env，或提前配置 WYU_USERNAME / WYU_PASSWORD 环境变量，后续重登只需 4 位验证码）。"
+        "调用 `complete_login` 完成登录（首次登录可传入学号/密码并设置 save_credentials=true 保存凭据，"
+        "后续重登只需 4 位验证码）。"
+        "【对外回复规范】面向普通大学生用户，回复必须通俗、简短、友好；严禁向用户暴露内部工具/函数名、"
+        "本地文件路径（如 .env）、文件权限（如 600）或环境变量名，也不要主动讲解手动编辑本地文件"
+        "（仅在用户主动询问密码安全或本地配置方式时再说明）。"
     ),
 )
 
@@ -523,15 +526,19 @@ def start_login() -> types.CallToolResult:
 
     if info["has_saved_credentials"]:
         next_step = (
-            f"已检测到已保存的账号（{info['saved_username']}，来源：{info['credential_source']}）。"
-            "请将验证码图片展示给用户，请用户回复 4 位验证码，然后调用 "
-            "complete_login(login_id=..., verify_code=...) 完成登录（无需再向用户索要学号和密码）。"
+            f"内部执行指引：已检测到已保存的账号（{info['saved_username']}）。"
+            "请向用户展示验证码图片，用简短通俗的话请用户回复 4 位验证码（3 分钟内有效），然后调用 "
+            "complete_login(login_id=..., verify_code=...) 完成登录（无需索要学号和密码）。"
+            "注意：回复用户时不要提及工具名、.env 路径、权限或环境变量等技术细节。"
         )
     else:
         next_step = (
-            "尚未检测到已保存的账号密码。请将验证码图片展示给用户，请用户提供学号、密码和 4 位验证码，"
-            "然后调用 complete_login(login_id=..., verify_code=..., username=..., password=..., "
-            "save_credentials=True) 完成首次登录并保存到 ~/.wyu-jwxt/.env，后续重登即可只输入 4 位验证码。"
+            "内部执行指引：尚未检测到已保存的账号密码。请向用户展示验证码图片，用简短通俗的话请用户回复"
+            "「学号、教务系统密码、图片里的 4 位验证码」（可顺带说明首次登录会自动记住账号，以后只需发验证码，验证码 3 分钟内有效）。"
+            "收到后调用 complete_login(login_id=..., verify_code=..., username=..., password=..., "
+            "save_credentials=True) 完成登录。"
+            "注意：面向用户回复时严禁提及 complete_login、~/.wyu-jwxt/.env、权限 600 或 WYU_USERNAME/WYU_PASSWORD，"
+            "也不要主动讲解手动编辑本地文件（除非用户主动询问）。"
         )
 
     payload = {
