@@ -1,9 +1,14 @@
-"""FastMCP server exposing Wuyi University (jxgl.wyu.edu.cn) tools."""
+"""MCP server exposing Wuyi University (jxgl.wyu.edu.cn) academic query and optional leave tools."""
 
 from __future__ import annotations
 
 import argparse
+import hmac
+import ipaddress
+import json
 import os
+import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -11,12 +16,79 @@ from mcp.server.mcpserver import MCPServer
 
 from . import get_data_dir
 from .cache import LocalCache
-from .client import DEFAULT_BASE_URL, SessionExpiredError, WyuJwxtClient, WyuJwxtError
+from .client import (
+    DEFAULT_BASE_URL,
+    SessionExpiredError,
+    WyuJwxtClient,
+    WyuJwxtError,
+    validate_base_url,
+)
+
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in _TRUTHY_VALUES
+
+
+def is_loopback_host(host: str) -> bool:
+    """Return True if host refers to a local loopback interface."""
+    normalized = (host or "").strip().lower()
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+class BearerAuthMiddleware:
+    """ASGI middleware enforcing Authorization: Bearer <token> on HTTP requests."""
+
+    def __init__(self, app: Any, token: str) -> None:
+        self.app = app
+        self._expected = f"Bearer {token}".encode("utf-8")
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        auth_value = next(
+            (value for key, value in (scope.get("headers") or []) if key.lower() == b"authorization"),
+            b"",
+        )
+        if not hmac.compare_digest(auth_value, self._expected):
+            body = json.dumps(
+                {"error": "Unauthorized: missing or invalid Bearer token."},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json; charset=utf-8"),
+                        (b"www-authenticate", b"Bearer"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        await self.app(scope, receive, send)
+
 
 DATA_DIR = get_data_dir()
 SESSION_FILE = DATA_DIR / ".session.json"
 CACHE_DB = DATA_DIR / ".cache.db"
-BASE_URL = os.environ.get("WYU_BASE_URL", DEFAULT_BASE_URL)
+BASE_URL = validate_base_url(os.environ.get("WYU_BASE_URL", DEFAULT_BASE_URL))
+ENABLE_WRITE = _env_flag("WYU_ENABLE_WRITE", default=False)
+ALLOW_SENSITIVE_INFO = _env_flag("WYU_ALLOW_SENSITIVE_INFO", default=False)
 
 # Default cache TTLs (seconds)
 SCHEDULE_TTL = 6 * 3600
@@ -28,9 +100,9 @@ LEAVE_TTL = 5 * 60
 mcp = MCPServer(
     "wyu-jwxt",
     instructions=(
-        "五邑大学教务管理系统（https://jxgl.wyu.edu.cn/）查询与请假服务。"
-        "首次使用或登录态过期时，请引导用户在浏览器登录教务系统并复制 Cookie，"
-        "然后调用 set_session_cookie 工具导入。"
+        "五邑大学教务管理系统（https://jxgl.wyu.edu.cn/）查询与可选请假服务。"
+        "首次使用或登录态过期时，推荐引导用户运行 `wyu-login --web` 登录，"
+        "或从本地文件导入浏览器 Cookie（`import_session_cookie_file`），尽量避免在聊天记录中直接粘贴 Cookie。"
     ),
 )
 
@@ -38,28 +110,76 @@ _client = WyuJwxtClient(session_file=SESSION_FILE, base_url=BASE_URL)
 _cache = LocalCache(db_path=CACHE_DB)
 
 
+def _cache_meta(res: dict[str, Any]) -> dict[str, Any]:
+    meta: dict[str, Any] = {
+        "source": res["source"],
+        "cache_age_seconds": res["cache_age_seconds"],
+    }
+    if "warning" in res:
+        meta["warning"] = res["warning"]
+    return meta
+
+
+def _error_response(exc: Exception, *, include_ok: bool = False) -> dict[str, Any]:
+    if isinstance(exc, ValueError):
+        error_type = "invalid_arguments"
+    elif isinstance(exc, SessionExpiredError):
+        error_type = "session_expired"
+    else:
+        error_type = "request_error"
+    payload: dict[str, Any] = {"error": str(exc), "error_type": error_type}
+    if include_ok:
+        payload = {"ok": False, **payload}
+    return payload
+
+
+def _session_save_response(parsed: dict[str, str], **extra: Any) -> dict[str, Any]:
+    status = _client.check_session()
+    return {
+        "ok": bool(status.get("logged_in")),
+        "saved_cookie_keys": list(parsed.keys()),
+        "session_file": str(SESSION_FILE),
+        **extra,
+        **status,
+    }
+
+
 def _summarize_grades(grades: list[dict[str, Any]]) -> dict[str, Any]:
     total_credits = 0.0
     weighted_sum = 0.0
     numeric_credits = 0.0
+    numeric_course_count = 0
+    excluded_non_numeric_courses = 0
+
     for item in grades:
         credit = item.get("credit")
-        if credit is None:
-            continue
-        total_credits += float(credit)
+        if credit is not None:
+            total_credits += float(credit)
         try:
             numeric_score = float(item.get("score", ""))
         except (TypeError, ValueError):
+            excluded_non_numeric_courses += 1
             continue
-        weighted_sum += numeric_score * float(credit)
-        numeric_credits += float(credit)
+        numeric_course_count += 1
+        if credit is not None:
+            weighted_sum += numeric_score * float(credit)
+            numeric_credits += float(credit)
 
     weighted_avg = round(weighted_sum / numeric_credits, 2) if numeric_credits > 0 else None
+    rounded_numeric_credits = round(numeric_credits, 2)
+    note = (
+        f"加权均分仅统计百分制数字成绩课程（共 {numeric_course_count} 门，"
+        f"合计 {rounded_numeric_credits} 学分），已排除 {excluded_non_numeric_courses} 门"
+        "等级制/通过制等非数字成绩课程；total_credits 包含全部课程学分。"
+    )
     return {
         "course_count": len(grades),
+        "numeric_course_count": numeric_course_count,
+        "excluded_non_numeric_courses": excluded_non_numeric_courses,
         "total_credits": round(total_credits, 2),
-        "numeric_graded_credits": round(numeric_credits, 2),
+        "numeric_graded_credits": rounded_numeric_credits,
         "weighted_average_score": weighted_avg,
+        "calculation_note": note,
     }
 
 
@@ -67,7 +187,7 @@ def _fetch_with_cache(
     cache_key: str,
     ttl_seconds: int,
     force_refresh: bool,
-    fetcher: Any,
+    fetcher: Callable[[], Any],
 ) -> dict[str, Any]:
     cached_data, age_seconds, is_fresh = _cache.get(cache_key, ttl_seconds)
     if cached_data is not None and is_fresh and not force_refresh:
@@ -93,7 +213,7 @@ def _fetch_with_cache(
                 "warning": f"{exc} 当前返回的是本地历史缓存数据。",
                 "data": cached_data,
             }
-        return {"error": str(exc), "error_type": "session_expired"}
+        return _error_response(exc)
     except WyuJwxtError as exc:
         if cached_data is not None:
             return {
@@ -102,16 +222,16 @@ def _fetch_with_cache(
                 "warning": f"实时查询失败（{exc}），当前返回的是本地历史缓存数据。",
                 "data": cached_data,
             }
-        return {"error": str(exc), "error_type": "request_error"}
+        return _error_response(exc)
 
 
 @mcp.tool()
 def set_session_cookie(cookie: str) -> dict[str, Any]:
     """导入并验证五邑大学教务系统（jxgl.wyu.edu.cn）的浏览器 Cookie。
 
-    用户在浏览器手动登录 https://jxgl.wyu.edu.cn/ 后，按 F12 -> Network ->
-    任选一个同域请求的 Request Headers 中的 Cookie（或仅复制 JSESSIONID 的值），
-    传给本工具即可完成本地会话持久化，无需提供账号密码。
+    安全提示：通过聊天框直接传递 Cookie 会留在对话记录中。
+    更推荐使用 `wyu-login --web` 登录，或将 Cookie 写入本地临时文件后调用
+    `import_session_cookie_file` 导入。
 
     Args:
         cookie: 完整 Cookie 字符串（如 "JSESSIONID=xxx; ..."）或单独的 JSESSIONID 值。
@@ -121,19 +241,56 @@ def set_session_cookie(cookie: str) -> dict[str, Any]:
     except WyuJwxtError as exc:
         return {"ok": False, "error": str(exc)}
 
-    status = _client.check_session()
-    return {
-        "ok": bool(status.get("logged_in")),
-        "saved_cookie_keys": list(parsed.keys()),
-        "session_file": str(SESSION_FILE),
-        **status,
-    }
+    return _session_save_response(
+        parsed,
+        security_note=(
+            "Cookie 已保存到本地会话文件。请注意通过聊天传入的 Cookie 可能留存在对话历史中，"
+            "建议下次优先使用 wyu-login --web 或 import_session_cookie_file。"
+        ),
+    )
+
+
+@mcp.tool()
+def import_session_cookie_file(file_path: str, delete_after: bool = False) -> dict[str, Any]:
+    """从本地文本文件读取并导入五邑大学教务系统 Cookie（避免 Cookie 留在聊天记录中）。
+
+    Args:
+        file_path: 包含 Cookie 字符串（或 JSESSIONID）的本地文本文件路径。
+        delete_after: 导入成功后是否自动删除该临时文件，默认 False。
+    """
+    try:
+        parsed = _client.import_cookie_file(Path(file_path).expanduser(), delete_after=delete_after)
+    except WyuJwxtError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    return _session_save_response(parsed, deleted_source_file=delete_after)
 
 
 @mcp.tool()
 def check_login_status() -> dict[str, Any]:
     """检查当前保存的五邑大学教务系统会话是否仍然有效。"""
     return _client.check_session()
+
+
+@mcp.tool()
+def clear_session(also_clear_cache: bool = False) -> dict[str, Any]:
+    """清除本地保存的教务系统登录态 Cookie（退出登录）。
+
+    Args:
+        also_clear_cache: 是否同时清空本地教务数据缓存，默认 False。
+    """
+    try:
+        removed = _client.clear_session()
+    except WyuJwxtError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    deleted_cache = _cache.clear() if also_clear_cache else 0
+    return {
+        "ok": True,
+        "session_removed": removed,
+        "cache_cleared": also_clear_cache,
+        "deleted_cache_entries": deleted_cache,
+    }
 
 
 @mcp.tool()
@@ -151,7 +308,8 @@ def get_schedule(
         week: 可选，指定第几周（如 12）；不传则返回整学期课表。
         force_refresh: 是否跳过本地缓存强制从教务系统刷新，默认 False。
     """
-    cache_key = f"schedule:{academic_year}:{semester}:w{week}" if week is not None else f"schedule:{academic_year}:{semester}:all"
+    suffix = f"w{week}" if week is not None else "all"
+    cache_key = f"schedule:{academic_year}:{semester}:{suffix}"
 
     def _fetch() -> list[dict[str, Any]]:
         courses = _client.get_schedule(academic_year, semester, week=week)
@@ -163,14 +321,11 @@ def get_schedule(
         return res
 
     courses_data: list[dict[str, Any]] = res["data"]
-
     return {
         "term": f"{academic_year}-{academic_year + 1}-{semester}",
         "week_filter": week,
         "count": len(courses_data),
-        "source": res["source"],
-        "cache_age_seconds": res["cache_age_seconds"],
-        **({"warning": res["warning"]} if "warning" in res else {}),
+        **_cache_meta(res),
         "courses": courses_data,
     }
 
@@ -198,8 +353,7 @@ def get_grades(
     cache_key = f"grades:{scope}"
 
     def _fetch() -> list[dict[str, Any]]:
-        grades = _client.get_grades(academic_year, semester)
-        return [g.model_dump() for g in grades]
+        return [g.model_dump() for g in _client.get_grades(academic_year, semester)]
 
     res = _fetch_with_cache(cache_key, GRADES_TTL, force_refresh, _fetch)
     if "error" in res:
@@ -209,9 +363,7 @@ def get_grades(
     return {
         "scope": f"{academic_year}-{academic_year + 1}-{semester}" if academic_year is not None else "全部学期",
         "summary": _summarize_grades(grades_data),
-        "source": res["source"],
-        "cache_age_seconds": res["cache_age_seconds"],
-        **({"warning": res["warning"]} if "warning" in res else {}),
+        **_cache_meta(res),
         "grades": grades_data,
     }
 
@@ -244,9 +396,7 @@ def get_exams(
     return {
         "term": f"{academic_year}-{academic_year + 1}-{semester}",
         "count": len(exams_data),
-        "source": res["source"],
-        "cache_age_seconds": res["cache_age_seconds"],
-        **({"warning": res["warning"]} if "warning" in res else {}),
+        **_cache_meta(res),
         "exams": exams_data,
     }
 
@@ -256,30 +406,43 @@ def get_student_info(
     include_sensitive: bool = False,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """获取五邑大学个人学籍卡片信息（默认对身份证、手机号、住址等敏感信息脱敏）。
+    """获取五邑大学个人学籍卡片信息（默认脱敏，且本地缓存仅保存脱敏版本）。
 
     Args:
-        include_sensitive: 是否返回未脱敏的身份证号、手机号、考生号和家庭住址，默认 False。
+        include_sensitive: 是否返回未脱敏的身份证号、手机号、考生号和家庭住址。
+            默认禁用；仅当服务端设置了环境变量 WYU_ALLOW_SENSITIVE_INFO=true 时才允许开启，且不会写入缓存。
         force_refresh: 是否跳过本地缓存强制从教务系统刷新，默认 False。
     """
-    cache_key = "student_info"
+    if include_sensitive:
+        if not ALLOW_SENSITIVE_INFO:
+            return {
+                "error": (
+                    "出于隐私保护，默认禁止返回未脱敏的身份证号、手机号、考生号和家庭住址。"
+                    "如确需查看，请在服务端显式设置环境变量 WYU_ALLOW_SENSITIVE_INFO=true。"
+                ),
+                "error_type": "permission_denied",
+            }
+        try:
+            info = _client.get_student_info()
+            _cache.set("student_info_masked", info.to_output_dict(include_sensitive=False))
+            return {
+                "source": "live",
+                "cache_age_seconds": 0,
+                "student_info": info.to_output_dict(include_sensitive=True),
+            }
+        except (SessionExpiredError, WyuJwxtError) as exc:
+            return _error_response(exc)
 
-    def _fetch() -> dict[str, Any]:
-        info = _client.get_student_info()
-        return info.model_dump()
+    def _fetch_masked() -> dict[str, Any]:
+        return _client.get_student_info().to_output_dict(include_sensitive=False)
 
-    res = _fetch_with_cache(cache_key, INFO_TTL, force_refresh, _fetch)
+    res = _fetch_with_cache("student_info_masked", INFO_TTL, force_refresh, _fetch_masked)
     if "error" in res:
         return res
 
-    from .models import StudentInfo
-
-    info_obj = StudentInfo(**res["data"])
     return {
-        "source": res["source"],
-        "cache_age_seconds": res["cache_age_seconds"],
-        **({"warning": res["warning"]} if "warning" in res else {}),
-        "student_info": info_obj.to_output_dict(include_sensitive=include_sensitive),
+        **_cache_meta(res),
+        "student_info": res["data"],
     }
 
 
@@ -308,7 +471,7 @@ def get_leave_applications(
     try:
         res = _fetch_with_cache(cache_key, LEAVE_TTL, force_refresh, _fetch)
     except ValueError as exc:
-        return {"error": str(exc), "error_type": "invalid_arguments"}
+        return _error_response(exc)
 
     if "error" in res:
         return res
@@ -320,9 +483,7 @@ def get_leave_applications(
         "page_size": page_size,
         "total": payload.get("total", len(items_data)),
         "count": len(items_data),
-        "source": res["source"],
-        "cache_age_seconds": res["cache_age_seconds"],
-        **({"warning": res["warning"]} if "warning" in res else {}),
+        **_cache_meta(res),
         "applications": items_data,
     }
 
@@ -337,13 +498,10 @@ def search_leave_teachers(query: str = "") -> dict[str, Any]:
     try:
         teachers = _client.search_teachers(query=query)
         return {"ok": True, "count": len(teachers), "teachers": teachers}
-    except SessionExpiredError as exc:
-        return {"ok": False, "error": str(exc), "error_type": "session_expired"}
-    except WyuJwxtError as exc:
-        return {"ok": False, "error": str(exc), "error_type": "request_error"}
+    except (SessionExpiredError, WyuJwxtError) as exc:
+        return _error_response(exc, include_ok=True)
 
 
-@mcp.tool()
 def apply_leave(
     start_date: str,
     start_period: int,
@@ -355,8 +513,11 @@ def apply_leave(
     off_campus_housing: bool = False,
     teacher_code: str = "",
     attachment_path: str | None = None,
+    allow_duplicate: bool = False,
 ) -> dict[str, Any]:
     """提交五邑大学学生请假申请（对应教务系统“增加学生请假申请”表单）。
+
+    需要设置环境变量 WYU_ENABLE_WRITE=true 才会向 MCP 客户端暴露此写工具。
 
     Args:
         start_date: 请假起始日期，格式 YYYY-MM-DD（如 "2026-12-16"）。
@@ -369,6 +530,7 @@ def apply_leave(
         off_campus_housing: 是否校外住宿，默认 False（否）。
         teacher_code: 带队教师代码（dm），仅 leave_type 为 "竞训" 时必填，可通过 search_leave_teachers 查询。
         attachment_path: 可选，本地证明材料文件路径（支持 jpg/gif/png/bmp/jpeg/pdf/zip/rar）。
+        allow_duplicate: 是否允许在相同时间段存在有效请假申请时仍强制提交，默认 False。
     """
     try:
         res = _client.apply_leave(
@@ -382,15 +544,16 @@ def apply_leave(
             off_campus_housing=off_campus_housing,
             teacher_code=teacher_code,
             attachment_path=attachment_path,
+            allow_duplicate=allow_duplicate,
         )
         _cache.clear()
         return res
-    except ValueError as exc:
-        return {"ok": False, "error": str(exc), "error_type": "invalid_arguments"}
-    except SessionExpiredError as exc:
-        return {"ok": False, "error": str(exc), "error_type": "session_expired"}
-    except WyuJwxtError as exc:
-        return {"ok": False, "error": str(exc), "error_type": "request_error"}
+    except (ValueError, SessionExpiredError, WyuJwxtError) as exc:
+        return _error_response(exc, include_ok=True)
+
+
+if ENABLE_WRITE:
+    mcp.tool()(apply_leave)
 
 
 @mcp.tool()
@@ -398,6 +561,18 @@ def clear_cache() -> dict[str, Any]:
     """清空本地教务数据缓存（不会清除登录态 Cookie）。"""
     deleted = _cache.clear()
     return {"ok": True, "deleted_entries": deleted}
+
+
+def build_http_app(host: str, token: str) -> Any:
+    """Build the Streamable HTTP ASGI app with optional Bearer Token authentication."""
+    if not is_loopback_host(host) and not token:
+        raise ValueError(
+            f"安全限制：绑定非本地地址 '{host}' 时必须设置环境变量 WYU_HTTP_TOKEN，已拒绝启动。"
+        )
+    app = mcp.streamable_http_app(host=host)
+    if token:
+        app = BearerAuthMiddleware(app, token=token)
+    return app
 
 
 def main() -> None:
@@ -413,7 +588,21 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.transport == "streamable-http":
-        mcp.run(transport="streamable-http", host=args.host, port=args.port)
+        token = os.environ.get("WYU_HTTP_TOKEN", "").strip()
+        try:
+            app = build_http_app(host=args.host, token=token)
+        except ValueError as exc:
+            print(f"错误：{exc}", file=sys.stderr)
+            sys.exit(1)
+
+        import uvicorn
+
+        uvicorn.run(
+            app,
+            host=args.host,
+            port=args.port,
+            log_level=mcp.settings.log_level.lower(),
+        )
     else:
         mcp.run(transport="stdio")
 

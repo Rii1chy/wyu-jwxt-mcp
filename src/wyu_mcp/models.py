@@ -7,29 +7,58 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+_WEEK_SPLIT_RE = re.compile(r"[,，\s]+")
+
+_WEEKDAY_NAMES: dict[int, str] = {
+    1: "周一",
+    2: "周二",
+    3: "周三",
+    4: "周四",
+    5: "周五",
+    6: "周六",
+    7: "周日",
+}
+
+_LEAVE_TYPE_NAMES: dict[str, str] = {
+    "01": "事假",
+    "02": "病假",
+    "03": "竞训",
+}
+
+_LEAVE_AUDIT_STATUS: dict[str, str] = {
+    "0": "退回",
+    "1": "未审核",
+    "2": "审核中",
+    "3": "审核通过",
+    "4": "审核不通过",
+}
+
+
+def _clean_str(raw: dict[str, Any], key: str) -> str:
+    return str(raw.get(key) or "").strip()
+
 
 def _parse_weeks(raw: Any) -> list[int]:
     """Parse week string like '1,2,3,5-8' into a sorted list of ints."""
     if not raw:
         return []
     if isinstance(raw, list):
-        result: list[int] = []
+        weeks_from_list: set[int] = set()
         for item in raw:
             try:
-                result.append(int(item))
+                weeks_from_list.add(int(item))
             except (TypeError, ValueError):
                 continue
-        return sorted(set(result))
+        return sorted(weeks_from_list)
 
     weeks: set[int] = set()
-    for part in re.split(r"[,，\s]+", str(raw).strip()):
+    for part in _WEEK_SPLIT_RE.split(str(raw).strip()):
         if not part:
             continue
         if "-" in part:
-            bounds = part.split("-", 1)
+            start_str, end_str = part.split("-", 1)
             try:
-                start, end = int(bounds[0]), int(bounds[1])
-                weeks.update(range(start, end + 1))
+                weeks.update(range(int(start_str), int(end_str) + 1))
             except ValueError:
                 continue
         else:
@@ -45,17 +74,6 @@ def _to_int(raw: Any, default: int = 0) -> int:
         return int(raw)
     except (TypeError, ValueError):
         return default
-
-
-_WEEKDAY_NAMES = {
-    1: "周一",
-    2: "周二",
-    3: "周三",
-    4: "周四",
-    5: "周五",
-    6: "周六",
-    7: "周日",
-}
 
 
 def _java_weekday_to_iso(raw: Any) -> int:
@@ -101,16 +119,16 @@ class Course(BaseModel):
     def from_raw(cls, raw: dict[str, Any]) -> "Course":
         iso_weekday = _java_weekday_to_iso(raw.get("jsxq"))
         return cls(
-            name=str(raw.get("kcmc") or "").strip(),
-            teacher=str(raw.get("teaxms") or "").strip(),
-            classroom=str(raw.get("jxcdmc") or "").strip(),
-            start_time=str(raw.get("qssj") or "").strip(),
-            end_time=str(raw.get("jssj") or "").strip(),
+            name=_clean_str(raw, "kcmc"),
+            teacher=_clean_str(raw, "teaxms"),
+            classroom=_clean_str(raw, "jxcdmc"),
+            start_time=_clean_str(raw, "qssj"),
+            end_time=_clean_str(raw, "jssj"),
             weekday=iso_weekday,
             weekday_name=_WEEKDAY_NAMES.get(iso_weekday, ""),
             weeks=_parse_weeks(raw.get("zc")),
-            term_code=str(raw.get("xnxqdm") or "").strip(),
-            course_code=str(raw.get("kcbh") or "").strip(),
+            term_code=_clean_str(raw, "xnxqdm"),
+            course_code=_clean_str(raw, "kcbh"),
         )
 
 
@@ -127,14 +145,14 @@ class Grade(BaseModel):
     @classmethod
     def from_raw(cls, raw: dict[str, Any]) -> "Grade":
         return cls(
-            course_name=str(raw.get("kcmc") or "").strip(),
-            score=str(raw.get("zcj") or "").strip(),
+            course_name=_clean_str(raw, "kcmc"),
+            score=_clean_str(raw, "zcj"),
             credit=_to_float(raw.get("xf")),
-            term=str(raw.get("xnxqmc") or "").strip(),
-            department=str(raw.get("kkbmmc") or "").strip(),
-            nature=str(raw.get("xdfsmc") or "").strip(),
-            course_code=str(raw.get("kcbh") or "").strip(),
-            student_name=str(raw.get("xsxm") or "").strip(),
+            term=_clean_str(raw, "xnxqmc"),
+            department=_clean_str(raw, "kkbmmc"),
+            nature=_clean_str(raw, "xdfsmc"),
+            course_code=_clean_str(raw, "kcbh"),
+            student_name=_clean_str(raw, "xsxm"),
         )
 
 
@@ -149,12 +167,12 @@ class Exam(BaseModel):
     @classmethod
     def from_raw(cls, raw: dict[str, Any]) -> "Exam":
         return cls(
-            course_name=str(raw.get("kcmc") or "").strip(),
-            date=str(raw.get("ksrq") or "").strip(),
-            time=str(raw.get("kssj") or "").strip(),
-            classroom=str(raw.get("kscdmc") or "").strip(),
-            exam_form=str(raw.get("ksxsmc") or "").strip(),
-            exam_type=str(raw.get("khxsmc") or "").strip(),
+            course_name=_clean_str(raw, "kcmc"),
+            date=_clean_str(raw, "ksrq"),
+            time=_clean_str(raw, "kssj"),
+            classroom=_clean_str(raw, "kscdmc"),
+            exam_form=_clean_str(raw, "ksxsmc"),
+            exam_type=_clean_str(raw, "khxsmc"),
         )
 
 
@@ -181,15 +199,15 @@ class StudentInfo(BaseModel):
         return cls(
             student_id=student_id.strip(),
             name=name.strip(),
-            enrollment_date=fields.get("rxrq", "").strip(),
-            pinyin_name=fields.get("py", "").strip(),
-            english_name=fields.get("xsywxm", "").strip(),
-            previous_school=fields.get("lyzx", "").strip(),
-            email=fields.get("email", "").strip(),
-            phone=fields.get("dh", "").strip(),
-            id_number=fields.get("sfzh", "").strip(),
-            home_address=fields.get("jtdz", "").strip(),
-            exam_number=fields.get("ksh", "").strip(),
+            enrollment_date=_clean_str(fields, "rxrq"),
+            pinyin_name=_clean_str(fields, "py"),
+            english_name=_clean_str(fields, "xsywxm"),
+            previous_school=_clean_str(fields, "lyzx"),
+            email=_clean_str(fields, "email"),
+            phone=_clean_str(fields, "dh"),
+            id_number=_clean_str(fields, "sfzh"),
+            home_address=_clean_str(fields, "jtdz"),
+            exam_number=_clean_str(fields, "ksh"),
         )
 
     def to_output_dict(self, include_sensitive: bool = False) -> dict[str, Any]:
@@ -200,21 +218,6 @@ class StudentInfo(BaseModel):
             data["exam_number"] = _mask_secret(self.exam_number, 3, 2)
             data["home_address"] = "[已脱敏，如需查看请传 include_sensitive=True]" if self.home_address else ""
         return data
-
-
-_LEAVE_TYPE_NAMES = {
-    "01": "事假",
-    "02": "病假",
-    "03": "竞训",
-}
-
-_LEAVE_AUDIT_STATUS = {
-    "0": "退回",
-    "1": "未审核",
-    "2": "审核中",
-    "3": "审核通过",
-    "4": "审核不通过",
-}
 
 
 class LeaveApplication(BaseModel):
@@ -244,35 +247,35 @@ class LeaveApplication(BaseModel):
 
     @classmethod
     def from_raw(cls, raw: dict[str, Any]) -> "LeaveApplication":
-        type_code = str(raw.get("qjlxdm") or "").strip()
-        type_name = str(raw.get("qjlxmc") or "").strip() or _LEAVE_TYPE_NAMES.get(type_code, "")
-        status_code = str(raw.get("shztdm") or "").strip()
-        status_name = str(raw.get("shztmc") or "").strip() or _LEAVE_AUDIT_STATUS.get(status_code, "未知")
+        type_code = _clean_str(raw, "qjlxdm")
+        status_code = _clean_str(raw, "shztdm")
         hours_val = _to_float(raw.get("qjxss"))
-        hours: int | float | None = int(hours_val) if hours_val is not None and hours_val.is_integer() else hours_val
+        hours: int | float | None = (
+            int(hours_val) if hours_val is not None and hours_val.is_integer() else hours_val
+        )
 
         return cls(
-            application_id=str(raw.get("sqdm") or "").strip(),
-            student_id=str(raw.get("xsbh") or "").strip(),
-            student_name=str(raw.get("xsxm") or "").strip(),
+            application_id=_clean_str(raw, "sqdm"),
+            student_id=_clean_str(raw, "xsbh"),
+            student_name=_clean_str(raw, "xsxm"),
             leave_type_code=type_code,
-            leave_type=type_name,
-            leave_campus=str(raw.get("sflx") or "").strip() == "0",
-            off_campus_housing=str(raw.get("sfxwzs") or "").strip() == "0",
-            start_date=str(raw.get("qsrq") or "").strip(),
-            start_period=str(raw.get("qsjcdm") or "").strip(),
-            start_time=str(raw.get("qssj") or "").strip(),
-            end_date=str(raw.get("jsrq") or "").strip(),
-            end_period=str(raw.get("jsjcdm") or "").strip(),
-            end_time=str(raw.get("jssj") or "").strip(),
+            leave_type=_clean_str(raw, "qjlxmc") or _LEAVE_TYPE_NAMES.get(type_code, ""),
+            leave_campus=_clean_str(raw, "sflx") == "0",
+            off_campus_housing=_clean_str(raw, "sfxwzs") == "0",
+            start_date=_clean_str(raw, "qsrq"),
+            start_period=_clean_str(raw, "qsjcdm"),
+            start_time=_clean_str(raw, "qssj"),
+            end_date=_clean_str(raw, "jsrq"),
+            end_period=_clean_str(raw, "jsjcdm"),
+            end_time=_clean_str(raw, "jssj"),
             days=_to_float(raw.get("ts")),
             hours=hours,
-            teacher=str(raw.get("teaxm") or "").strip(),
-            reason=str(raw.get("bz") or "").strip(),
-            attachment_name=str(raw.get("filename") or "").strip(),
-            attachment_path=str(raw.get("filepath") or "").strip(),
-            applied_at=str(raw.get("cjsj") or "").strip(),
+            teacher=_clean_str(raw, "teaxm"),
+            reason=_clean_str(raw, "bz"),
+            attachment_name=_clean_str(raw, "filename"),
+            attachment_path=_clean_str(raw, "filepath"),
+            applied_at=_clean_str(raw, "cjsj"),
             audit_status_code=status_code,
-            audit_status=status_name,
-            audit_note=str(raw.get("shjgsm") or "").strip(),
+            audit_status=_clean_str(raw, "shztmc") or _LEAVE_AUDIT_STATUS.get(status_code, "未知"),
+            audit_note=_clean_str(raw, "shjgsm"),
         )

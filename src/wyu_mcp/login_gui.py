@@ -10,27 +10,37 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
 import threading
 import time
-import tkinter as tk
 from pathlib import Path
-from tkinter import ttk
 
 import httpx
-from PIL import Image, ImageTk
 
-from .client import DEFAULT_BASE_URL, DEFAULT_UA, WyuJwxtClient
+try:
+    import tkinter as tk
+    from tkinter import ttk
+    from PIL import Image, ImageTk
+except ImportError as exc:
+    raise SystemExit(
+        f"图形弹窗登录器缺少可选依赖（{exc}）。\n"
+        "请改用跨平台 Web 登录页：uv run wyu-login --web\n"
+        "或安装可选 GUI 依赖：uv sync --extra gui"
+    ) from exc
+
+from . import write_private_text
+from .client import DEFAULT_BASE_URL, DEFAULT_UA, WyuJwxtClient, validate_base_url
 from .login_cli import ENV_FILE, SESSION_FILE, encrypt_password, load_dotenv_file
 
 
 class WyuLoginWindow:
     def __init__(self) -> None:
         env_vals = load_dotenv_file(ENV_FILE)
-        self.base_url = (
+        self.base_url = validate_base_url(
             os.environ.get("WYU_BASE_URL")
             or env_vals.get("WYU_BASE_URL")
             or DEFAULT_BASE_URL
-        ).rstrip("/")
+        )
         self.username = (
             os.environ.get("WYU_USERNAME") or env_vals.get("WYU_USERNAME") or ""
         ).strip()
@@ -205,13 +215,13 @@ class WyuLoginWindow:
                 msg = str(result.get("message") or "")
                 if code is not None and code >= 0:
                     cookies = dict(self.http.cookies.items())
-                    SESSION_FILE.write_text(
+                    write_private_text(
+                        SESSION_FILE,
                         json.dumps(
                             {"base_url": self.base_url, "cookies": cookies},
                             ensure_ascii=False,
                             indent=2,
                         ),
-                        encoding="utf-8",
                     )
                     checker = WyuJwxtClient(session_file=SESSION_FILE, base_url=self.base_url)
                     status = checker.check_session()

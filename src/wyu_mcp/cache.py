@@ -8,14 +8,17 @@ import time
 from pathlib import Path
 from typing import Any
 
+from . import ensure_private_dir, ensure_private_file
+
 
 class LocalCache:
     """Stores JSON-serializable query results in a local SQLite database."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        ensure_private_dir(self.db_path.parent)
         self._init_db()
+        ensure_private_file(self.db_path)
 
     def _connect(self) -> sqlite3.Connection:
         return sqlite3.connect(self.db_path)
@@ -64,6 +67,7 @@ class LocalCache:
                 (key, payload, time.time()),
             )
             conn.commit()
+        ensure_private_file(self.db_path)
 
     def clear(self) -> int:
         with self._connect() as conn:
