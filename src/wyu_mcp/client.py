@@ -37,6 +37,7 @@ _TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
 _FALSY_VALUES = frozenset({"0", "false", "no", "off"})
 _ENV_PROXY_LOCK = threading.Lock()
 _READ_RETRY_ERRORS = (httpx.RemoteProtocolError, httpx.ConnectError)
+_RECONCILE_BACKOFFS: tuple[float, ...] = (2.0, 5.0)
 _SESSION_IDLE_WARNING_SECONDS = 25 * 60
 
 _SESSION_EXPIRED_MSG = (
@@ -1032,9 +1033,10 @@ class WyuJwxtClient:
             ) from cause
         return {
             "ok": True,
+            "reconciled": True,
             "reconciled_after_timeout": True,
             "message": (
-                "提交请求超时，但核对请假列表发现该申请已成功入库"
+                "提交请求超时或传输中断，但核对请假列表发现该申请已成功入库"
                 f"（ID={reconciled.application_id}，状态：{reconciled.audit_status}），请勿重复提交。"
             ),
             "existing_application": reconciled.model_dump(),
@@ -1128,7 +1130,7 @@ class WyuJwxtClient:
                     client, self.LEAVE_ADD, data=post_data, referer=add_referer, retry=False
                 )
             except WyuJwxtError as exc:
-                if isinstance(exc.__cause__, httpx.TimeoutException):
+                if isinstance(exc.__cause__, httpx.TransportError):
                     return self._reconcile_leave_timeout(
                         start_date=start_date,
                         start_period=start_period,
@@ -1182,6 +1184,47 @@ class WyuJwxtClient:
         code = (app.audit_status_code or "").strip()
         return code in _DELETABLE_LEAVE_STATUS_CODES
 
+    def _reconcile_delete_transport_error(
+        self,
+        *,
+        application_id: str,
+        target: LeaveApplication,
+        cause: Exception,
+    ) -> dict[str, Any]:
+        """Re-query leave applications with backoff after an uncertain delete transport error."""
+        last_check_error: Exception | None = None
+        for delay in _RECONCILE_BACKOFFS:
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                remaining = self._find_leave_by_id(application_id)
+            except SessionExpiredError:
+                raise
+            except WyuJwxtError as check_exc:
+                last_check_error = check_exc
+                continue
+
+            if remaining is None:
+                return {
+                    "ok": True,
+                    "reconciled": True,
+                    "reconciled_after_timeout": isinstance(cause.__cause__, httpx.TimeoutException),
+                    "verified_deleted": True,
+                    "message": (
+                        "删除请假请求传输中断或超时，但回查请假列表确认该申请"
+                        f"（ID={application_id}）已成功删除。"
+                    ),
+                    "deleted_application": target.model_dump(),
+                }
+            raise WyuJwxtError(
+                f"删除请假请求传输中断或超时，回查请假列表该申请（ID={application_id}）仍存在，可安全重试。"
+            ) from cause
+
+        raise WyuJwxtError(
+            f"删除请假请求传输中断或超时，且多次回查请假列表均失败（{last_check_error}）。"
+            f"删除结果不确定，请稍后调用 get_leave_applications 核对（ID={application_id}）后再决定是否重试。"
+        ) from cause
+
     def delete_leave(self, application_id: str) -> dict[str, Any]:
         """Delete/revoke a pending or returned leave application via /new/student/xsqjsq/delete."""
         cleaned_id = application_id.strip()
@@ -1212,22 +1255,12 @@ class WyuJwxtClient:
                     retry=False,
                 )
             except WyuJwxtError as exc:
-                if isinstance(exc.__cause__, httpx.TimeoutException):
-                    remaining = self._find_leave_by_id(cleaned_id)
-                    if remaining is None:
-                        return {
-                            "ok": True,
-                            "reconciled_after_timeout": True,
-                            "verified_deleted": True,
-                            "message": (
-                                "删除请假请求超时，但回查请假列表确认该申请"
-                                f"（ID={cleaned_id}）已成功删除。"
-                            ),
-                            "deleted_application": target.model_dump(),
-                        }
-                    raise WyuJwxtError(
-                        f"删除请假请求超时，回查请假列表该申请（ID={cleaned_id}）仍存在，可安全重试。"
-                    ) from exc
+                if isinstance(exc.__cause__, httpx.TransportError):
+                    return self._reconcile_delete_transport_error(
+                        application_id=cleaned_id,
+                        target=target,
+                        cause=exc,
+                    )
                 raise
 
         self._touch_session_verified()

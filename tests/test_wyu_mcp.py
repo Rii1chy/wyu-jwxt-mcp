@@ -975,6 +975,7 @@ def test_delete_leave_timeout_reconciliation_and_mcp_tool(
     test_cache = LocalCache(db_path=tmp_path / ".cache.db")
     test_cache.set("leave:p1:r20", {"total": 1, "items": [{"application_id": "SQ_TIMEOUT"}]})
 
+    monkeypatch.setattr("wyu_mcp.client._RECONCILE_BACKOFFS", (0.0, 0.0))
     monkeypatch.setattr(server_mod, "_client", test_client)
     monkeypatch.setattr(server_mod, "_cache", test_cache)
 
@@ -982,7 +983,98 @@ def test_delete_leave_timeout_reconciliation_and_mcp_tool(
     assert isinstance(tool_res, types.CallToolResult)
     assert tool_res.is_error is False
     assert tool_res.structured_content["ok"] is True
+    assert tool_res.structured_content["reconciled"] is True
     assert tool_res.structured_content["reconciled_after_timeout"] is True
     assert tool_res.structured_content["verified_deleted"] is True
     # Cache must be cleared after deletion
     assert test_cache.get("leave:p1:r20", max_age_seconds=3600)[0] is None
+
+
+def test_delete_leave_remote_protocol_error_reconciliation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr("wyu_mcp.client._RECONCILE_BACKOFFS", (0.0, 0.0))
+    session_file = tmp_path / ".session.json"
+    session_file.write_text(
+        json.dumps({"base_url": DEFAULT_BASE_URL, "cookies": {"JSESSIONID": "OK"}}),
+        encoding="utf-8",
+    )
+
+    sample_row = {
+        "sqdm": "SQ_DISCONNECT",
+        "qjlxdm": "01",
+        "qsrq": "2026-12-16",
+        "qsjcdm": "09",
+        "jsrq": "2026-12-16",
+        "jsjcdm": "10",
+        "shztdm": "1",
+        "shztmc": "未审核",
+    }
+
+    # Case 1: RemoteProtocolError on delete + first re-check times out + second re-check confirms deleted
+    state = {"records": [dict(sample_row)], "datas_calls": 0}
+
+    def handler_reconcile_ok(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/student/xsqjsq":
+            return httpx.Response(200, text="<html>leave</html>")
+        if request.url.path == "/new/student/xsqjsq/datas":
+            state["datas_calls"] += 1
+            if state["datas_calls"] == 2:
+                raise httpx.ReadTimeout("recheck timeout 1")
+            return httpx.Response(200, json={"total": len(state["records"]), "rows": list(state["records"])})
+        if request.url.path == "/new/student/xsqjsq/delete":
+            state["records"].clear()
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return httpx.Response(404)
+
+    client1 = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler_reconcile_ok),
+    )
+    res1 = client1.delete_leave("SQ_DISCONNECT")
+    assert res1["ok"] is True
+    assert res1["reconciled"] is True
+    assert res1["verified_deleted"] is True
+    assert state["datas_calls"] == 3
+
+    # Case 2: RemoteProtocolError on delete + re-check shows record still exists -> safe to retry
+    def handler_still_present(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/student/xsqjsq":
+            return httpx.Response(200, text="<html>leave</html>")
+        if request.url.path == "/new/student/xsqjsq/datas":
+            return httpx.Response(200, json={"total": 1, "rows": [dict(sample_row)]})
+        if request.url.path == "/new/student/xsqjsq/delete":
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return httpx.Response(404)
+
+    client2 = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler_still_present),
+    )
+    with pytest.raises(WyuJwxtError, match="可安全重试"):
+        client2.delete_leave("SQ_DISCONNECT")
+
+    # Case 3: RemoteProtocolError on delete + all re-checks time out -> uncertain outcome message
+    state3 = {"datas_calls": 0}
+
+    def handler_recheck_all_fail(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/student/xsqjsq":
+            return httpx.Response(200, text="<html>leave</html>")
+        if request.url.path == "/new/student/xsqjsq/datas":
+            state3["datas_calls"] += 1
+            if state3["datas_calls"] == 1:
+                return httpx.Response(200, json={"total": 1, "rows": [dict(sample_row)]})
+            raise httpx.ReadTimeout("recheck timeout")
+        if request.url.path == "/new/student/xsqjsq/delete":
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+        return httpx.Response(404)
+
+    client3 = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler_recheck_all_fail),
+    )
+    with pytest.raises(WyuJwxtError, match="删除结果不确定"):
+        client3.delete_leave("SQ_DISCONNECT")
