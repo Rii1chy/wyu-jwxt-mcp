@@ -17,45 +17,21 @@ import time
 from pathlib import Path
 
 import httpx
-from cryptography.hazmat.primitives import padding
-from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from . import get_data_dir, write_private_text
-from .client import DEFAULT_BASE_URL, DEFAULT_UA, WyuJwxtClient, WyuJwxtError, validate_base_url
+from .auth import encrypt_password, load_dotenv_file
+from .client import (
+    DEFAULT_BASE_URL,
+    WyuJwxtClient,
+    WyuJwxtError,
+    create_http_client,
+    validate_base_url,
+)
 
 DATA_DIR = get_data_dir()
 ENV_FILE = DATA_DIR / ".env"
 SESSION_FILE = DATA_DIR / ".session.json"
 CAPTCHA_FILE = DATA_DIR / ".captcha.jpg"
-
-
-def load_dotenv_file(path: Path) -> dict[str, str]:
-    values: dict[str, str] = {}
-    if not path.exists():
-        return values
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, val = line.split("=", 1)
-        key = key.strip()
-        val = val.strip().strip('"').strip("'")
-        if key:
-            values[key] = val
-    return values
-
-
-def encrypt_password(password: str, verifycode: str) -> str:
-    """Encrypt password using WYU login page algorithm (AES-128-ECB + PKCS7 -> hex)."""
-    if len(verifycode) != 4:
-        raise ValueError(f"验证码应为 4 位，实际收到 {len(verifycode)} 位")
-    key = (verifycode * 4).encode("utf-8")
-    padder = padding.PKCS7(128).padder()
-    padded = padder.update(password.encode("utf-8")) + padder.finalize()
-    cipher = Cipher(algorithms.AES(key), modes.ECB())
-    encryptor = cipher.encryptor()
-    encrypted = encryptor.update(padded) + encryptor.finalize()
-    return encrypted.hex()
 
 
 def open_image(path: Path) -> None:
@@ -101,12 +77,7 @@ def _run_cli_login() -> None:
         sys.exit(1)
 
     try:
-        with httpx.Client(
-            base_url=base_url,
-            headers={"User-Agent": DEFAULT_UA, "Referer": f"{base_url}/"},
-            timeout=20.0,
-            follow_redirects=True,
-        ) as client:
+        with create_http_client(base_url=base_url, timeout=20.0) as client:
             print(f"正在连接 {base_url} ...")
             client.get("/")
 

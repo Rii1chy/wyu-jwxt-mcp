@@ -29,8 +29,9 @@ except ImportError as exc:
     ) from exc
 
 from . import write_private_text
-from .client import DEFAULT_BASE_URL, DEFAULT_UA, WyuJwxtClient, validate_base_url
-from .login_cli import ENV_FILE, SESSION_FILE, encrypt_password, load_dotenv_file
+from .auth import encrypt_password, load_dotenv_file
+from .client import DEFAULT_BASE_URL, WyuJwxtClient, create_http_client, validate_base_url
+from .login_cli import ENV_FILE, SESSION_FILE
 
 
 class WyuLoginWindow:
@@ -48,12 +49,7 @@ class WyuLoginWindow:
             os.environ.get("WYU_PASSWORD") or env_vals.get("WYU_PASSWORD") or ""
         ).strip()
 
-        self.http = httpx.Client(
-            base_url=self.base_url,
-            headers={"User-Agent": DEFAULT_UA, "Referer": f"{self.base_url}/"},
-            timeout=20.0,
-            follow_redirects=True,
-        )
+        self.http = create_http_client(base_url=self.base_url, timeout=20.0)
         self._photo: ImageTk.PhotoImage | None = None
         self._busy = False
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import hmac
 import ipaddress
 import json
@@ -12,9 +13,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import mcp.types as types
 from mcp.server.mcpserver import MCPServer
 
 from . import get_data_dir
+from .auth import PendingLoginManager, clear_dotenv_credentials
 from .cache import LocalCache
 from .client import (
     DEFAULT_BASE_URL,
@@ -101,13 +104,19 @@ mcp = MCPServer(
     "wyu-jwxt",
     instructions=(
         "五邑大学教务管理系统（https://jxgl.wyu.edu.cn/）查询与可选请假服务。"
-        "首次使用或登录态过期时，推荐引导用户运行 `wyu-login --web` 登录，"
-        "或从本地文件导入浏览器 Cookie（`import_session_cookie_file`），尽量避免在聊天记录中直接粘贴 Cookie。"
+        "首次使用或登录态过期时，可直接调用 `start_login` 获取验证码图片并在对话中引导用户输入 4 位验证码后调用 `complete_login` 完成登录"
+        "（首次登录可传入学号/密码并设置 save_credentials=true 保存到 ~/.wyu-jwxt/.env，后续重登只需 4 位验证码）；"
+        "在本地桌面环境也可运行 `wyu-login --web`，或从本地文件导入浏览器 Cookie（`import_session_cookie_file`）。"
     ),
 )
 
 _client = WyuJwxtClient(session_file=SESSION_FILE, base_url=BASE_URL)
 _cache = LocalCache(db_path=CACHE_DB)
+_login_manager = PendingLoginManager(
+    data_dir=DATA_DIR,
+    client=_client,
+    base_url=BASE_URL,
+)
 
 
 def _cache_meta(res: dict[str, Any]) -> dict[str, Any]:
@@ -226,6 +235,93 @@ def _fetch_with_cache(
 
 
 @mcp.tool()
+def start_login() -> list[types.TextContent | types.ImageContent]:
+    """发起两步对话式登录：向教务系统申请临时会话并拉取 4 位图形验证码图片。
+
+    适用于 Muse 等云端主机或无桌面环境（无法打开本地 Web 登录页的场景）。
+    返回内容同时包含验证码图片（ImageContent）以及本地临时图片路径（供不自动渲染
+    ImageContent 的客户端直接把图片发给用户查看）。临时会话有效期 3 分钟。
+    """
+    try:
+        info = _login_manager.start_login()
+    except WyuJwxtError as exc:
+        return [
+            types.TextContent(
+                type="text",
+                text=json.dumps(_error_response(exc, include_ok=True), ensure_ascii=False),
+            )
+        ]
+
+    if info["has_saved_credentials"]:
+        next_step = (
+            f"已检测到已保存的账号（{info['saved_username']}，来源：{info['credential_source']}）。"
+            "请将验证码图片展示给用户，请用户回复 4 位验证码，然后调用 "
+            "complete_login(login_id=..., verify_code=...) 完成登录（无需再向用户索要学号和密码）。"
+        )
+    else:
+        next_step = (
+            "尚未检测到已保存的账号密码。请将验证码图片展示给用户，请用户提供学号、密码和 4 位验证码，"
+            "然后调用 complete_login(login_id=..., verify_code=..., username=..., password=..., "
+            "save_credentials=True) 完成首次登录并保存到 ~/.wyu-jwxt/.env，后续重登即可只输入 4 位验证码。"
+        )
+
+    payload = {
+        "ok": True,
+        "login_id": info["login_id"],
+        "expires_in_seconds": info["expires_in_seconds"],
+        "captcha_image_path": info["captcha_path"],
+        "has_saved_credentials": info["has_saved_credentials"],
+        "saved_username": info["saved_username"],
+        "credential_source": info["credential_source"],
+        "next_step": next_step,
+    }
+    encoded_image = base64.b64encode(info["image_bytes"]).decode("ascii")
+    return [
+        types.TextContent(
+            type="text",
+            text=json.dumps(payload, ensure_ascii=False),
+        ),
+        types.ImageContent(
+            type="image",
+            data=encoded_image,
+            mimeType=info["mime_type"],
+        ),
+    ]
+
+
+@mcp.tool()
+def complete_login(
+    login_id: str,
+    verify_code: str,
+    username: str | None = None,
+    password: str | None = None,
+    save_credentials: bool = False,
+) -> dict[str, Any]:
+    """提交 4 位验证码完成两步登录，并将登录态同步到本地会话文件。
+
+    若环境变量（WYU_USERNAME / WYU_PASSWORD）或 ~/.wyu-jwxt/.env 中已保存凭据，
+    则 username 和 password 可留空，仅传 login_id 和 verify_code 即可完成登录。
+
+    Args:
+        login_id: start_login 返回的临时登录会话 ID（有效期 3 分钟）。
+        verify_code: 用户识别出的 4 位图形验证码。
+        username: 可选，教务系统学号；留空时自动读取环境变量或 ~/.wyu-jwxt/.env。
+        password: 可选，教务系统密码；留空时自动读取环境变量或 ~/.wyu-jwxt/.env。
+        save_credentials: 登录成功后是否将学号和密码写入 ~/.wyu-jwxt/.env（0600 权限）以便后续免密重登，默认 False。
+    """
+    try:
+        return _login_manager.complete_login(
+            login_id=login_id,
+            verify_code=verify_code,
+            username=username,
+            password=password,
+            save_credentials=save_credentials,
+        )
+    except (ValueError, WyuJwxtError) as exc:
+        return _error_response(exc, include_ok=True)
+
+
+@mcp.tool()
 def set_session_cookie(cookie: str) -> dict[str, Any]:
     """导入并验证五邑大学教务系统（jxgl.wyu.edu.cn）的浏览器 Cookie。
 
@@ -273,11 +369,15 @@ def check_login_status() -> dict[str, Any]:
 
 
 @mcp.tool()
-def clear_session(also_clear_cache: bool = False) -> dict[str, Any]:
+def clear_session(
+    also_clear_cache: bool = False,
+    also_clear_saved_credentials: bool = False,
+) -> dict[str, Any]:
     """清除本地保存的教务系统登录态 Cookie（退出登录）。
 
     Args:
         also_clear_cache: 是否同时清空本地教务数据缓存，默认 False。
+        also_clear_saved_credentials: 是否同时清除 ~/.wyu-jwxt/.env 中保存的学号密码，默认 False。
     """
     try:
         removed = _client.clear_session()
@@ -285,11 +385,15 @@ def clear_session(also_clear_cache: bool = False) -> dict[str, Any]:
         return {"ok": False, "error": str(exc)}
 
     deleted_cache = _cache.clear() if also_clear_cache else 0
+    cleared_creds = (
+        clear_dotenv_credentials(DATA_DIR / ".env") if also_clear_saved_credentials else False
+    )
     return {
         "ok": True,
         "session_removed": removed,
         "cache_cleared": also_clear_cache,
         "deleted_cache_entries": deleted_cache,
+        "credentials_cleared": cleared_creds,
     }
 
 

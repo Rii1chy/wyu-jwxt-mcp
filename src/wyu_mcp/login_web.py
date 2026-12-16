@@ -21,10 +21,15 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-import httpx
-
 from . import get_data_dir, write_private_text
-from .client import DEFAULT_BASE_URL, DEFAULT_UA, WyuJwxtClient, WyuJwxtError, validate_base_url
+from .auth import encrypt_password, load_dotenv_file
+from .client import (
+    DEFAULT_BASE_URL,
+    WyuJwxtClient,
+    WyuJwxtError,
+    create_http_client,
+    validate_base_url,
+)
 
 
 def _render_login_html(
@@ -315,8 +320,6 @@ def run_web_login(
     data_dir: Path | None = None,
 ) -> bool:
     """Start a temporary local Web login server and block until login succeeds or interrupted."""
-    from .login_cli import encrypt_password, load_dotenv_file
-
     resolved_data_dir = data_dir or get_data_dir()
     env_file = resolved_data_dir / ".env"
     session_file = resolved_data_dir / ".session.json"
@@ -341,12 +344,7 @@ def run_web_login(
 
     access_token = secrets.token_urlsafe(16)
     http_lock = threading.Lock()
-    http_client = httpx.Client(
-        base_url=base_url,
-        headers={"User-Agent": DEFAULT_UA, "Referer": f"{base_url}/"},
-        timeout=20.0,
-        follow_redirects=True,
-    )
+    http_client = create_http_client(base_url=base_url, timeout=20.0)
     login_succeeded = threading.Event()
     initialized = False
 

@@ -31,9 +31,11 @@ DEFAULT_UA = (
 
 ALLOWED_LEAVE_UPLOAD_EXTS = ("jpg", "gif", "png", "bmp", "jpeg", "pdf", "zip", "rar")
 
+_TRUTHY_VALUES = frozenset({"1", "true", "yes", "on"})
+
 _SESSION_EXPIRED_MSG = (
     "教务系统登录态已过期（通常不活跃数十分钟至数小时后失效）。"
-    "请运行 wyu-login --web 重新登录，或从浏览器导入新 Cookie"
+    "请调用 start_login 获取验证码重新登录，或运行 wyu-login --web / 从浏览器导入新 Cookie"
     "（若触发二次扫码认证，请使用浏览器登录后导入 Cookie）。"
 )
 _GRADES_PAGE_SIZE = 200
@@ -70,6 +72,52 @@ class WyuJwxtError(Exception):
 
 class SessionExpiredError(WyuJwxtError):
     """Raised when the user's browser session cookie is missing or expired."""
+
+
+def create_http_client(
+    base_url: str = DEFAULT_BASE_URL,
+    *,
+    cookies: dict[str, str] | None = None,
+    timeout: float = 20.0,
+    transport: httpx.BaseTransport | None = None,
+    trust_env: bool | None = None,
+) -> httpx.Client:
+    """Create an httpx.Client safe for cloud containers with non-standard NO_PROXY entries.
+
+    By default ``trust_env=False`` to avoid httpx crashing on bracketed IPv6
+    entries in ``NO_PROXY`` (common in cloud sandboxes/Kubernetes). Set
+    ``WYU_TRUST_ENV=true`` to opt back in; if httpx still raises ``ValueError``
+    while parsing proxy env vars, we fall back to ``trust_env=False``.
+    """
+    validated_url = validate_base_url(base_url)
+    if trust_env is None:
+        raw_flag = os.environ.get("WYU_TRUST_ENV", "")
+        use_trust_env = raw_flag.strip().lower() in _TRUTHY_VALUES
+    else:
+        use_trust_env = trust_env
+
+    kwargs: dict[str, Any] = {
+        "base_url": validated_url,
+        "headers": {
+            "User-Agent": DEFAULT_UA,
+            "Referer": f"{validated_url}/",
+        },
+        "timeout": timeout,
+        "follow_redirects": True,
+        "trust_env": use_trust_env,
+    }
+    if cookies is not None:
+        kwargs["cookies"] = cookies
+    if transport is not None:
+        kwargs["transport"] = transport
+
+    try:
+        return httpx.Client(**kwargs)
+    except (ValueError, httpx.InvalidURL):
+        if use_trust_env:
+            kwargs["trust_env"] = False
+            return httpx.Client(**kwargs)
+        raise
 
 
 def validate_base_url(url: str) -> str:
@@ -250,16 +298,22 @@ class WyuJwxtClient:
         except (OSError, json.JSONDecodeError):
             self._cookies = {}
 
+    def save_cookie_dict(self, cookies: dict[str, str]) -> dict[str, str]:
+        cleaned = {str(k).strip(): str(v).strip() for k, v in cookies.items() if str(k).strip()}
+        if not cleaned:
+            raise WyuJwxtError("未能获取到有效 Cookie。")
+        self._cookies = cleaned
+        write_private_text(
+            self.session_file,
+            json.dumps({"base_url": self.base_url, "cookies": cleaned}, ensure_ascii=False, indent=2),
+        )
+        return cleaned
+
     def save_cookie_string(self, raw_cookie: str) -> dict[str, str]:
         parsed = parse_cookie_string(raw_cookie)
         if not parsed:
             raise WyuJwxtError("未能从输入中解析出有效 Cookie，请粘贴浏览器中的 Cookie 或 JSESSIONID。")
-        self._cookies = parsed
-        write_private_text(
-            self.session_file,
-            json.dumps({"base_url": self.base_url, "cookies": parsed}, ensure_ascii=False, indent=2),
-        )
-        return parsed
+        return self.save_cookie_dict(parsed)
 
     def import_cookie_file(self, file_path: Path, delete_after: bool = False) -> dict[str, str]:
         """Read a Cookie string from a local file and save it into the session file."""
@@ -291,22 +345,15 @@ class WyuJwxtClient:
     def _make_client(self) -> httpx.Client:
         if not self._cookies:
             raise SessionExpiredError(
-                "尚未配置教务系统登录态。请运行 wyu-login --web 登录，或先在浏览器登录 "
-                "https://jxgl.wyu.edu.cn/ 后导入 Cookie。"
+                "尚未配置教务系统登录态。请调用 start_login 获取验证码登录，"
+                "或运行 wyu-login --web / 从浏览器导入 Cookie。"
             )
-        kwargs: dict[str, Any] = {
-            "base_url": self.base_url,
-            "headers": {
-                "User-Agent": DEFAULT_UA,
-                "Referer": f"{self.base_url}/",
-            },
-            "cookies": self._cookies,
-            "timeout": self.timeout,
-            "follow_redirects": True,
-        }
-        if self._transport is not None:
-            kwargs["transport"] = self._transport
-        return httpx.Client(**kwargs)
+        return create_http_client(
+            base_url=self.base_url,
+            cookies=self._cookies,
+            timeout=self.timeout,
+            transport=self._transport,
+        )
 
     @staticmethod
     def _looks_like_login_page(resp: httpx.Response) -> bool:

@@ -11,6 +11,12 @@ import httpx
 import pytest
 
 from wyu_mcp import get_data_dir
+from wyu_mcp.auth import (
+    PendingLoginManager,
+    clear_dotenv_credentials,
+    load_dotenv_file,
+    save_dotenv_credentials,
+)
 from wyu_mcp.cache import LocalCache
 from wyu_mcp.client import (
     DEFAULT_BASE_URL,
@@ -18,6 +24,7 @@ from wyu_mcp.client import (
     WyuJwxtError,
     _extract_schedule_date_range_from_html,
     calculate_leave_duration,
+    create_http_client,
     normalize_leave_type,
     parse_cookie_string,
     validate_base_url,
@@ -341,3 +348,141 @@ def test_data_dir_and_encrypt_password(monkeypatch: pytest.MonkeyPatch, tmp_path
     assert val == {"v": 1}
     assert fresh is True
     assert age is not None
+
+
+def test_create_http_client_handles_bracketed_ipv6_no_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,[::1],[fd00::]/8")
+    monkeypatch.setenv("no_proxy", "localhost,[::1]")
+    monkeypatch.delenv("WYU_TRUST_ENV", raising=False)
+
+    with create_http_client(DEFAULT_BASE_URL) as client:
+        assert client._trust_env is False
+
+    monkeypatch.setenv("WYU_TRUST_ENV", "true")
+    with create_http_client(DEFAULT_BASE_URL) as client:
+        assert client is not None
+
+
+def test_two_step_pending_login_and_saved_dotenv_credentials(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("WYU_USERNAME", raising=False)
+    monkeypatch.delenv("WYU_PASSWORD", raising=False)
+    monkeypatch.delenv("WYU_COOKIE", raising=False)
+
+    png_bytes = b"\x89PNG\r\n\x1a\nfake-captcha-png"
+    received_forms: list[dict[str, str]] = []
+    mode = {"response_code": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(
+                200,
+                text="<html>login</html>",
+                headers={"Set-Cookie": "JSESSIONID=PRELOGIN123; Path=/"},
+            )
+        if request.url.path == "/yzm":
+            return httpx.Response(
+                200,
+                content=png_bytes,
+                headers={"Content-Type": "image/png"},
+            )
+        if request.url.path == "/new/login":
+            from urllib.parse import parse_qs
+
+            parsed = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
+            received_forms.append(parsed)
+            if mode["response_code"] == -302:
+                return httpx.Response(200, json={"code": -302, "message": "需要扫码认证"})
+            return httpx.Response(
+                200,
+                json={"code": 0, "message": "ok"},
+                headers={"Set-Cookie": "JSESSIONID=AUTHED999; Path=/"},
+            )
+        if request.url.path == "/new/welcome.page":
+            return httpx.Response(
+                200,
+                text='<div data-userbh="3123000001" data-userxm="张三"></div>',
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    session_file = tmp_path / ".session.json"
+    client = WyuJwxtClient(session_file=session_file, base_url=DEFAULT_BASE_URL, transport=transport)
+    manager = PendingLoginManager(
+        data_dir=tmp_path,
+        client=client,
+        base_url=DEFAULT_BASE_URL,
+        ttl_seconds=180,
+        transport=transport,
+    )
+
+    # 1. First login: no saved credentials yet
+    step1 = manager.start_login()
+    assert step1["has_saved_credentials"] is False
+    assert step1["mime_type"] == "image/png"
+    assert step1["image_bytes"] == png_bytes
+    cap_path = Path(step1["captcha_path"])
+    assert cap_path.exists()
+
+    special_pwd = 'P@ss#123"word'
+    res1 = manager.complete_login(
+        login_id=step1["login_id"],
+        verify_code="ab12",
+        username="3123000001",
+        password=special_pwd,
+        save_credentials=True,
+    )
+    assert res1["ok"] is True
+    assert res1["logged_in"] is True
+    assert res1["credentials_saved_to_dotenv"] is True
+    assert res1["student_id"] == "3123000001"
+    assert not cap_path.exists()
+    assert received_forms[-1]["account"] == "3123000001"
+    assert received_forms[-1]["pwd"] == encrypt_password(special_pwd, "ab12")
+
+    # 2. Second login: reuses saved .env credentials with only 4-char verify_code
+    step2 = manager.start_login()
+    assert step2["has_saved_credentials"] is True
+    assert step2["saved_username"] == "3123000001"
+    res2 = manager.complete_login(login_id=step2["login_id"], verify_code="cd34")
+    assert res2["ok"] is True
+    assert res2["credential_source"] == "dotenv"
+    assert received_forms[-1]["pwd"] == encrypt_password(special_pwd, "cd34")
+
+    # 3. Secondary auth (-302) returns clear error and cleans up captcha
+    mode["response_code"] = -302
+    step3 = manager.start_login()
+    cap3 = Path(step3["captcha_path"])
+    res3 = manager.complete_login(login_id=step3["login_id"], verify_code="ef56")
+    assert res3["ok"] is False
+    assert res3["code"] == -302
+    assert res3["error_type"] == "secondary_auth_required"
+    assert not cap3.exists()
+
+    # 4. Expired login_id raises WyuJwxtError
+    short_mgr = PendingLoginManager(
+        data_dir=tmp_path,
+        client=client,
+        base_url=DEFAULT_BASE_URL,
+        ttl_seconds=-1,
+        transport=transport,
+    )
+    step4 = short_mgr.start_login()
+    with pytest.raises(WyuJwxtError, match="已过期"):
+        short_mgr.complete_login(login_id=step4["login_id"], verify_code="gh78")
+
+    # 5. Dotenv save/clear preserves unrelated keys
+    env_file = tmp_path / ".env"
+    env_file.write_text("WYU_BASE_URL=https://jxgl.wyu.edu.cn\n", encoding="utf-8")
+    save_dotenv_credentials(env_file, "3123000001", special_pwd)
+    loaded = load_dotenv_file(env_file)
+    assert loaded["WYU_BASE_URL"] == "https://jxgl.wyu.edu.cn"
+    assert loaded["WYU_PASSWORD"] == special_pwd
+    assert clear_dotenv_credentials(env_file) is True
+    after_clear = load_dotenv_file(env_file)
+    assert "WYU_USERNAME" not in after_clear
+    assert "WYU_PASSWORD" not in after_clear
+    assert after_clear["WYU_BASE_URL"] == "https://jxgl.wyu.edu.cn"
