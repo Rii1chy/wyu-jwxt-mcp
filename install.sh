@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # 五邑大学教务系统 MCP Server (wyu-jwxt-mcp) macOS / Linux 一键安装脚本
-# 用法: curl -fsSL https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/install.sh | bash
+# 用法: curl -fsSL https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/install.sh | bash
 
 set -euo pipefail
 
-DEFAULT_SOURCE="https://github.com/chenwei3285936410-eng/wyu-jwxt-mcp/archive/refs/heads/main.tar.gz"
+DEFAULT_SOURCE="https://github.com/Rii1chy/wyu-jwxt-mcp/archive/refs/heads/main.tar.gz"
 CN_PYPI_MIRROR="https://pypi.tuna.tsinghua.edu.cn/simple"
 
 INSTALL_SOURCE="${WYU_INSTALL_SOURCE:-$DEFAULT_SOURCE}"

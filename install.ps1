@@ -6,7 +6,7 @@
     自动检测/安装 uv，从 GitHub 直接安装 wyu-mcp（无需 git，自动管理 Python 3.11+），
     完成安装自检，并输出豆包工作版「连接器」及标准 MCP 客户端所需配置。
 .EXAMPLE
-    irm https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/install.ps1 | iex
+    irm https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/install.ps1 | iex
 #>
 
 Set-StrictMode -Version Latest
@@ -19,7 +19,7 @@ try {
     # Ignore in non-interactive hosts without a console handle
 }
 
-$DefaultSource = "https://github.com/chenwei3285936410-eng/wyu-jwxt-mcp/archive/refs/heads/main.zip"
+$DefaultSource = "https://github.com/Rii1chy/wyu-jwxt-mcp/archive/refs/heads/main.zip"
 $CnPyPiMirror = "https://pypi.tuna.tsinghua.edu.cn/simple"
 
 $InstallSource = if ($env:WYU_INSTALL_SOURCE) { $env:WYU_INSTALL_SOURCE.Trim() } else { $DefaultSource }

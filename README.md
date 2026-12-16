@@ -41,7 +41,7 @@
 
 ```text
 请帮我安装五邑大学教务系统 MCP（wyu-jwxt-mcp）：
-读取 https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/INSTALL.md 并严格按其中步骤在当前电脑完成安装与自检，完成后把配置豆包工作版「连接器」所需的命令路径和步骤发给我。
+读取 https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/INSTALL.md 并严格按其中步骤在当前电脑完成安装与自检，完成后把配置豆包工作版「连接器」所需的命令路径和步骤发给我。
 ```
 
 ### 方式 2：终端一行命令一键安装
@@ -50,11 +50,11 @@
 
 - **Windows（PowerShell）**：
   ```powershell
-  irm https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/install.ps1 | iex
+  irm https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/install.ps1 | iex
   ```
 - **macOS / Linux**：
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/install.sh | bash
+  curl -fsSL https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/install.sh | bash
   ```
 
 > **国内网络提示**：脚本在默认源失败时会自动切换清华 PyPI 镜像重试；也可主动指定 `WYU_USE_CN_MIRROR=1`（Windows：`$env:WYU_USE_CN_MIRROR="1"; ...`）加速依赖下载。更新到最新版只需重新运行同一条命令即可。

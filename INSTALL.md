@@ -16,13 +16,13 @@
 ### Windows（PowerShell）
 
 ```powershell
-irm https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/install.ps1 | iex
 ```
 
 ### macOS / Linux（Bash / Zsh）
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/install.sh | bash
 ```
 
 ### 网络受限 / 国内镜像兜底
@@ -31,15 +31,15 @@ curl -fsSL https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/
 
 - **Windows PowerShell**：
   ```powershell
-  $env:WYU_USE_CN_MIRROR="1"; irm https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/install.ps1 | iex
+  $env:WYU_USE_CN_MIRROR="1"; irm https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/install.ps1 | iex
   ```
 - **macOS / Linux**：
   ```bash
-  WYU_USE_CN_MIRROR=1 curl -fsSL https://raw.githubusercontent.com/chenwei3285936410-eng/wyu-jwxt-mcp/main/install.sh | bash
+  WYU_USE_CN_MIRROR=1 curl -fsSL https://raw.githubusercontent.com/Rii1chy/wyu-jwxt-mcp/main/install.sh | bash
   ```
 - 若用户本机已安装 `uv` 且可直接访问 GitHub 归档包，也可直接执行：
   ```bash
-  uv tool install --force --reinstall --python ">=3.11" --default-index https://pypi.tuna.tsinghua.edu.cn/simple "https://github.com/chenwei3285936410-eng/wyu-jwxt-mcp/archive/refs/heads/main.zip"
+  uv tool install --force --reinstall --python ">=3.11" --default-index https://pypi.tuna.tsinghua.edu.cn/simple "https://github.com/Rii1chy/wyu-jwxt-mcp/archive/refs/heads/main.zip"
   ```
 
 ---
