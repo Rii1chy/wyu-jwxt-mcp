@@ -27,7 +27,8 @@
 
 ### 写操作（默认开启）
 - `apply_leave` — 提交学生请假申请（支持事假 / 病假 / 竞训及证明附件上传，内置防重复提交校验与超时自动核对）。
-  - **默认开启**；如需只读模式，可在环境变量中设置 `WYU_ENABLE_WRITE=false` 关闭此工具注册。
+- `delete_leave` — 撤销/删除未审核或退回状态的学生请假申请（删除前校验申请存在且处于可删除状态，拦截已审核通过的申请；删除后自动清缓存并回查列表确认，支持超时自动对账）。
+  - 以上写操作工具**默认开启**；如需只读模式，可在环境变量中设置 `WYU_ENABLE_WRITE=false` 关闭注册。
 
 ---
 
@@ -172,7 +173,7 @@ Authorization: Bearer <你的 WYU_HTTP_TOKEN>
 | --- | --- | --- |
 | `WYU_USERNAME` / `WYU_PASSWORD` | 空 | 预置教务系统学号/密码（推荐，避免首次登录密码进入聊天记录） |
 | `WYU_DATA_DIR` | `~/.wyu-jwxt` | 本地会话、缓存与 `.env` 数据目录 |
-| `WYU_ENABLE_WRITE` | `true` | 默认注册写操作工具 `apply_leave`；设为 `false` 可切换为只读模式 |
+| `WYU_ENABLE_WRITE` | `true` | 默认注册写操作工具（`apply_leave`、`delete_leave`）；设为 `false` 可切换为只读模式 |
 | `WYU_ALLOW_SENSITIVE_INFO` | `false` | 设为 `true` 才允许 `get_student_info(include_sensitive=True)` 实时返回未脱敏字段 |
 | `WYU_TRUST_ENV` | `true` | 是否继承系统代理环境变量；启用时会自动清洗 `NO_PROXY` 中带方括号的 IPv6 条目（如 `[::1]`）并保留 `HTTP_PROXY`/`HTTPS_PROXY`；设为 `false` 可强制直连 |
 | `WYU_TERM_START_DATE` | 自动探测 | 可选覆盖学期第 1 周周一日期，支持单学期格式 `2026-08-31` 或多学期映射 `202601=2026-08-31,202602=2027-03-01` |

@@ -996,8 +996,26 @@ def apply_leave(
         return _error_tool_result(exc, include_ok=True)
 
 
+def delete_leave(application_id: str) -> types.CallToolResult:
+    """撤销/删除一条未审核或退回状态的学生请假申请。
+
+    默认已启用此写工具；如需只读模式，可设置环境变量 WYU_ENABLE_WRITE=false 关闭。
+    删除前会自动核验申请是否存在且处于可删除状态（未审核/退回），删除后自动清空缓存并回查确认。
+
+    Args:
+        application_id: 请假申请单号（即 get_leave_applications 返回的 application_id / sqdm）。
+    """
+    try:
+        res = _client.delete_leave(application_id=application_id)
+        _cache.clear()
+        return _tool_ok_result(res)
+    except (ValueError, SessionExpiredError, WyuJwxtError) as exc:
+        return _error_tool_result(exc, include_ok=True)
+
+
 if ENABLE_WRITE:
     mcp.tool()(apply_leave)
+    mcp.tool()(delete_leave)
 
 
 @mcp.tool()

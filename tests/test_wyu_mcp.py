@@ -833,3 +833,156 @@ def test_mcp_tools_structured_output_and_is_error(
     assert status_res.structured_content["logged_in"] is False
     assert "start_login" in status_res.structured_content["reason"]
     assert "set_session_cookie" not in status_res.structured_content["reason"]
+
+
+def test_delete_leave_success_and_validation(tmp_path: Path) -> None:
+    from urllib.parse import parse_qs
+
+    session_file = tmp_path / ".session.json"
+    session_file.write_text(
+        json.dumps({"base_url": DEFAULT_BASE_URL, "cookies": {"JSESSIONID": "OK"}}),
+        encoding="utf-8",
+    )
+
+    records = [
+        {
+            "sqdm": "SQ_PENDING",
+            "qjlxdm": "01",
+            "qsrq": "2026-12-16",
+            "qsjcdm": "09",
+            "jsrq": "2026-12-16",
+            "jsjcdm": "10",
+            "shztdm": "1",
+            "shztmc": "未审核",
+        },
+        {
+            "sqdm": "SQ_RETURNED",
+            "qjlxdm": "01",
+            "qsrq": "2026-12-15",
+            "qsjcdm": "01",
+            "jsrq": "2026-12-15",
+            "jsjcdm": "02",
+            "shztdm": "0",
+            "shztmc": "退回",
+        },
+        {
+            "sqdm": "SQ_APPROVED",
+            "qjlxdm": "01",
+            "qsrq": "2026-12-10",
+            "qsjcdm": "01",
+            "jsrq": "2026-12-10",
+            "jsjcdm": "02",
+            "shztdm": "3",
+            "shztmc": "审核通过",
+        },
+    ]
+    delete_requests: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/student/xsqjsq":
+            return httpx.Response(200, text="<html>leave</html>")
+        if request.url.path == "/new/student/xsqjsq/datas":
+            return httpx.Response(200, json={"total": len(records), "rows": list(records)})
+        if request.url.path == "/new/student/xsqjsq/delete":
+            form = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
+            delete_requests.append(
+                {
+                    "form": form,
+                    "referer": request.headers.get("referer"),
+                    "xhr": request.headers.get("x-requested-with"),
+                }
+            )
+            pk = form.get("pk")
+            records[:] = [r for r in records if r["sqdm"] != pk]
+            return httpx.Response(200, json={"code": 0, "data": "", "message": "删除申请成功"})
+        return httpx.Response(404)
+
+    client = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+
+    # 1. Deleting a pending application succeeds and verifies removal
+    res = client.delete_leave("SQ_PENDING")
+    assert res["ok"] is True
+    assert res["verified_deleted"] is True
+    assert res["message"] == "删除申请成功"
+    assert res["deleted_application"]["application_id"] == "SQ_PENDING"
+    assert len(delete_requests) == 1
+    assert delete_requests[0]["form"] == {"action": "2", "pk": "SQ_PENDING"}
+    assert delete_requests[0]["referer"] == f"{DEFAULT_BASE_URL}/new/student/xsqjsq/update.page?action=1&pk=SQ_PENDING"
+    assert delete_requests[0]["xhr"] == "XMLHttpRequest"
+
+    # 2. Deleting a returned application also succeeds
+    res_ret = client.delete_leave("SQ_RETURNED")
+    assert res_ret["ok"] is True
+    assert res_ret["verified_deleted"] is True
+    assert len(delete_requests) == 2
+
+    # 3. Deleting a non-existent application is rejected without POST /delete
+    with pytest.raises(WyuJwxtError, match="未找到请假申请记录"):
+        client.delete_leave("SQ_NOT_EXIST")
+    assert len(delete_requests) == 2
+
+    # 4. Deleting an approved application is rejected without POST /delete
+    with pytest.raises(WyuJwxtError, match="仅允许撤销/删除"):
+        client.delete_leave("SQ_APPROVED")
+    assert len(delete_requests) == 2
+
+    # 5. Empty application_id raises ValueError
+    with pytest.raises(ValueError, match="不能为空"):
+        client.delete_leave("   ")
+
+
+def test_delete_leave_timeout_reconciliation_and_mcp_tool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    session_file = tmp_path / ".session.json"
+    session_file.write_text(
+        json.dumps({"base_url": DEFAULT_BASE_URL, "cookies": {"JSESSIONID": "OK"}}),
+        encoding="utf-8",
+    )
+    records = [
+        {
+            "sqdm": "SQ_TIMEOUT",
+            "qjlxdm": "01",
+            "qsrq": "2026-12-16",
+            "qsjcdm": "09",
+            "jsrq": "2026-12-16",
+            "jsjcdm": "10",
+            "shztdm": "1",
+            "shztmc": "未审核",
+        }
+    ]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/student/xsqjsq":
+            return httpx.Response(200, text="<html>leave</html>")
+        if request.url.path == "/new/student/xsqjsq/datas":
+            return httpx.Response(200, json={"total": len(records), "rows": list(records)})
+        if request.url.path == "/new/student/xsqjsq/delete":
+            # Server actually deleted it, then timed out before responding
+            records.clear()
+            raise httpx.ReadTimeout("timed out")
+        return httpx.Response(404)
+
+    test_client = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+    test_cache = LocalCache(db_path=tmp_path / ".cache.db")
+    test_cache.set("leave:p1:r20", {"total": 1, "items": [{"application_id": "SQ_TIMEOUT"}]})
+
+    monkeypatch.setattr(server_mod, "_client", test_client)
+    monkeypatch.setattr(server_mod, "_cache", test_cache)
+
+    tool_res = asyncio.run(server_mod.mcp.call_tool("delete_leave", {"application_id": "SQ_TIMEOUT"}))
+    assert isinstance(tool_res, types.CallToolResult)
+    assert tool_res.is_error is False
+    assert tool_res.structured_content["ok"] is True
+    assert tool_res.structured_content["reconciled_after_timeout"] is True
+    assert tool_res.structured_content["verified_deleted"] is True
+    # Cache must be cleared after deletion
+    assert test_cache.get("leave:p1:r20", max_age_seconds=3600)[0] is None

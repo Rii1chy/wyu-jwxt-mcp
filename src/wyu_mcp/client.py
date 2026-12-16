@@ -50,6 +50,8 @@ _FITNESS_PAGE_SIZE = 50
 _MAX_LEAVE_REASON_LEN = 300
 _DEFAULT_TOTAL_PERIODS = 12
 _INACTIVE_LEAVE_STATUS_CODES = frozenset({"0", "4"})  # 0=退回, 4=审核不通过
+_DELETABLE_LEAVE_STATUS_CODES = frozenset({"0", "1"})  # 0=退回, 1=未审核
+_DELETABLE_LEAVE_STATUS_NAMES = frozenset({"退回", "未审核"})
 
 _D1_RE = re.compile(r"""['"]?d1['"]?\s*[:=]\s*['"](\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?)['"]""")
 _D2_RE = re.compile(r"""['"]?d2['"]?\s*[:=]\s*['"](\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}:\d{2})?)['"]""")
@@ -347,6 +349,8 @@ class WyuJwxtClient:
     LEAVE_DATA = "/new/student/xsqjsq/datas"
     LEAVE_ADD_PAGE = "/new/student/xsqjsq/add.page"
     LEAVE_ADD = "/new/student/xsqjsq/add"
+    LEAVE_UPDATE_PAGE = "/new/student/xsqjsq/update.page"
+    LEAVE_DELETE = "/new/student/xsqjsq/delete"
     TEACHER_COMBO = "/new/combo/teaCombo"
     UPLOAD_FILE = "/new/upload/upload"
     WELCOME_PAGE = "/new/welcome.page"
@@ -1153,5 +1157,91 @@ class WyuJwxtClient:
                 "reason": cleaned_reason,
                 "attachment_name": filename,
             },
+            "raw_response": result,
+        }
+
+    def _find_leave_by_id(self, application_id: str) -> LeaveApplication | None:
+        """Locate a leave application by its primary key (sqdm) across pages."""
+        target_id = application_id.strip()
+        page = 1
+        page_size = 100
+        while True:
+            apps, total = self.get_leave_applications(page=page, page_size=page_size)
+            for app in apps:
+                if app.application_id == target_id:
+                    return app
+            if not apps or page * page_size >= total:
+                return None
+            page += 1
+
+    @staticmethod
+    def _is_deletable_leave(app: LeaveApplication) -> bool:
+        status = (app.audit_status or "").strip()
+        if status and status != "未知":
+            return status in _DELETABLE_LEAVE_STATUS_NAMES
+        code = (app.audit_status_code or "").strip()
+        return code in _DELETABLE_LEAVE_STATUS_CODES
+
+    def delete_leave(self, application_id: str) -> dict[str, Any]:
+        """Delete/revoke a pending or returned leave application via /new/student/xsqjsq/delete."""
+        cleaned_id = application_id.strip()
+        if not cleaned_id:
+            raise ValueError("请假申请单号 application_id 不能为空")
+        self._load_cookies()
+
+        target = self._find_leave_by_id(cleaned_id)
+        if target is None:
+            raise WyuJwxtError(f"未找到请假申请记录（ID={cleaned_id}），无法删除。")
+        if not self._is_deletable_leave(target):
+            status_label = target.audit_status or target.audit_status_code or "未知状态"
+            raise WyuJwxtError(
+                f"请假申请（ID={cleaned_id}）当前状态为“{status_label}”，"
+                "仅允许撤销/删除“未审核”或“退回”状态的申请。"
+            )
+
+        delete_referer = f"{self.base_url}{self.LEAVE_UPDATE_PAGE}?action=1&pk={cleaned_id}"
+        post_data = {"action": "2", "pk": cleaned_id}
+
+        with self._make_client() as client:
+            try:
+                result = self._post_json(
+                    client,
+                    self.LEAVE_DELETE,
+                    data=post_data,
+                    referer=delete_referer,
+                    retry=False,
+                )
+            except WyuJwxtError as exc:
+                if isinstance(exc.__cause__, httpx.TimeoutException):
+                    remaining = self._find_leave_by_id(cleaned_id)
+                    if remaining is None:
+                        return {
+                            "ok": True,
+                            "reconciled_after_timeout": True,
+                            "verified_deleted": True,
+                            "message": (
+                                "删除请假请求超时，但回查请假列表确认该申请"
+                                f"（ID={cleaned_id}）已成功删除。"
+                            ),
+                            "deleted_application": target.model_dump(),
+                        }
+                    raise WyuJwxtError(
+                        f"删除请假请求超时，回查请假列表该申请（ID={cleaned_id}）仍存在，可安全重试。"
+                    ) from exc
+                raise
+
+        self._touch_session_verified()
+        remaining = self._find_leave_by_id(cleaned_id)
+        if remaining is not None:
+            raise WyuJwxtError(
+                f"教务系统返回删除成功，但回查请假列表该申请（ID={cleaned_id}，"
+                f"状态：{remaining.audit_status}）仍存在，请稍后核对。"
+            )
+
+        return {
+            "ok": True,
+            "verified_deleted": True,
+            "message": str(result.get("message") or "删除申请成功"),
+            "deleted_application": target.model_dump(),
             "raw_response": result,
         }
