@@ -1078,3 +1078,410 @@ def test_delete_leave_remote_protocol_error_reconciliation(
     )
     with pytest.raises(WyuJwxtError, match="删除结果不确定"):
         client3.delete_leave("SQ_DISCONNECT")
+
+
+def test_update_leave_partial_and_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session_file = tmp_path / ".session.json"
+    session_file.write_text(json.dumps({"cookies": {"JSESSIONID": "ok"}}), encoding="utf-8")
+    monkeypatch.setattr("wyu_mcp.client._RECONCILE_BACKOFFS", (0.0, 0.0))
+
+    pending_row = {
+        "sqdm": "SQ_EDIT_1",
+        "xsbh": "3123000001",
+        "xsxm": "张三",
+        "qjlxdm": "01",
+        "qjlxmc": "事假",
+        "sflx": "1",
+        "sfxwzs": "1",
+        "qsrq": "2026-12-18",
+        "qsjcdm": "01",
+        "jsrq": "2026-12-18",
+        "jsjcdm": "04",
+        "ts": "0.33",
+        "qjxss": "4",
+        "bz": "原请假原因",
+        "shztdm": "1",
+        "shztmc": "未审核",
+        "filename": "proof.pdf",
+        "filepath": "/uploads/proof.pdf",
+    }
+    approved_row = {
+        **pending_row,
+        "sqdm": "SQ_APPROVED",
+        "shztdm": "3",
+        "shztmc": "审核通过",
+    }
+
+    update_html = """
+    <html><script>
+    var xqjcsEmpty = 'false' === 'true';
+    var xqjcdm = '01,02,03,04,05,06,07,08,09,10,11,12';
+    var fname = 'proof.pdf';
+    var zts = parseInt($('#ts').val())+parseInt("1");
+    var maxts = parseInt("28");
+    </script><input id="uploadFile" value="/uploads/proof.pdf"/></html>
+    """
+    captured_post: dict[str, str] = {}
+    state = {"updated": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/student/xsqjsq":
+            return httpx.Response(200, text="<html>leave</html>")
+        if request.url.path == "/new/student/xsqjsq/datas":
+            row = dict(pending_row)
+            if state["updated"]:
+                row["bz"] = "修改后的原因"
+                row["jsjcdm"] = "06"
+            return httpx.Response(200, json={"total": 2, "rows": [row, dict(approved_row)]})
+        if request.url.path == "/new/student/xsqjsq/update.page":
+            return httpx.Response(200, text=update_html)
+        if request.url.path == "/new/student/xsqjsq/update":
+            from urllib.parse import parse_qs
+
+            parsed = parse_qs(request.content.decode("utf-8"))
+            for k, v in parsed.items():
+                captured_post[k] = v[0]
+            state["updated"] = True
+            return httpx.Response(200, json={"code": 0, "message": "修改成功"})
+        return httpx.Response(404)
+
+    client = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+
+    # Guard: approved application cannot be updated
+    with pytest.raises(WyuJwxtError, match="仅允许修改"):
+        client.update_leave("SQ_APPROVED", reason="试图修改")
+
+    # Partial update: only end_period and reason changed; start_date/attachment preserved
+    res = client.update_leave("SQ_EDIT_1", end_period=6, reason="修改后的原因")
+    assert res["ok"] is True
+    assert captured_post["action"] == "1"
+    assert captured_post["pk"] == "SQ_EDIT_1"
+    assert captured_post["qsrq"] == "2026-12-18"
+    assert captured_post["qsjcdm"] == "01"
+    assert captured_post["jsjcdm"] == "06"
+    assert captured_post["bz"] == "修改后的原因"
+    assert captured_post["filename"] == "proof.pdf"
+    assert captured_post["filepath"] == "/uploads/proof.pdf"
+    assert res["updated_application"]["reason"] == "修改后的原因"
+
+
+def test_preview_leave_impact(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session_file = tmp_path / ".session.json"
+    session_file.write_text(json.dumps({"cookies": {"JSESSIONID": "ok"}}), encoding="utf-8")
+
+    # 2026-08-31 is Week 1 Monday -> 2026-09-04 is Week 1 Friday (weekday 5, Java jsxq=6)
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/student/xsgrkb/main.page":
+            return httpx.Response(200, text="<html>schedule</html>")
+        if request.url.path == "/new/student/xsgrkb/getCalendarWeekDatas":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": [
+                        {
+                            "kcmc": "数据结构",
+                            "teaxms": "李老师",
+                            "jxcdmc": "南主楼301",
+                            "qssj": "08:30",
+                            "jssj": "10:05",
+                            "jsxq": "6",  # Friday
+                            "zc": "1",
+                            "qsrq": "2026-09-04",
+                            "xnxqdm": "202601",
+                            "kcbh": "CS101",
+                        },
+                        {
+                            "kcmc": "大学英语",
+                            "teaxms": "王老师",
+                            "jxcdmc": "北主楼202",
+                            "qssj": "19:30",
+                            "jssj": "21:05",
+                            "jsxq": "6",  # Friday evening (outside periods 1..4)
+                            "zc": "1",
+                            "qsrq": "2026-09-04",
+                            "xnxqdm": "202601",
+                            "kcbh": "EN101",
+                        },
+                    ],
+                },
+            )
+        if request.url.path == "/new/student/xsqjsq":
+            return httpx.Response(200, text="<html>leave</html>")
+        if request.url.path == "/new/student/xsqjsq/datas":
+            return httpx.Response(
+                200,
+                json={
+                    "total": 1,
+                    "rows": [
+                        {
+                            "sqdm": "SQ_EXIST",
+                            "qjlxdm": "01",
+                            "qjlxmc": "事假",
+                            "qsrq": "2026-09-04",
+                            "qsjcdm": "01",
+                            "jsrq": "2026-09-04",
+                            "jsjcdm": "02",
+                            "shztdm": "1",
+                            "shztmc": "未审核",
+                            "bz": "已有请假",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    test_client = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+    test_cache = LocalCache(db_path=tmp_path / ".cache.db")
+    monkeypatch.setattr(server_mod, "_client", test_client)
+    monkeypatch.setattr(server_mod, "_cache", test_cache)
+
+    res = server_mod.preview_leave_impact("2026-09-04", 1, "2026-09-04", 4)
+    assert res.is_error is False
+    sc = res.structured_content
+    assert sc["term"] == "2026-2027-1"
+    assert sc["affected_course_count"] == 1
+    assert sc["affected_courses"][0]["course_name"] == "数据结构"
+    assert len(sc["teachers_to_notify"]) == 1
+    assert sc["teachers_to_notify"][0]["teacher"] == "李老师"
+    assert sc["existing_leave_conflict_count"] == 1
+    assert sc["existing_leave_conflicts"][0]["application_id"] == "SQ_EXIST"
+
+
+def test_get_notices_list_and_detail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session_file = tmp_path / ".session.json"
+    session_file.write_text(json.dumps({"cookies": {"JSESSIONID": "ok"}}), encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/desktop/news":
+            return httpx.Response(200, text="<html>news</html>")
+        if request.url.path == "/new/desktop/newsData":
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": [
+                        {
+                            "ggtzdm": "N001",
+                            "bt": "关于2026年补考安排的通知",
+                            "cjsj": "2026-12-10 09:00:00",
+                            "summary": "请相关同学按时参加补考",
+                            "istop": "1",
+                        },
+                        {
+                            "ggtzdm": "N002",
+                            "bt": "2026-2027学年选课须知",
+                            "cjsj": "2026-12-08 10:00:00",
+                            "summary": "第一轮选课即将开始",
+                            "istop": "0",
+                        },
+                    ],
+                },
+            )
+        if request.url.path == "/new/desktop/ggtzview.page":
+            return httpx.Response(
+                200,
+                text="<html><body><h1>关于2026年补考安排的通知</h1><div class='layui-card-body'>发布时间：2026-12-10 09:00:00\n补考将于下周举行。</div></body></html>",
+            )
+        return httpx.Response(404)
+
+    test_client = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+    test_cache = LocalCache(db_path=tmp_path / ".cache.db")
+    monkeypatch.setattr(server_mod, "_client", test_client)
+    monkeypatch.setattr(server_mod, "_cache", test_cache)
+
+    list_res = server_mod.get_notices(page=1, page_size=1)
+    assert list_res.is_error is False
+    sc = list_res.structured_content
+    assert sc["mode"] == "list"
+    assert sc["total"] == 2
+    assert sc["count"] == 1
+    assert sc["notices"][0]["notice_id"] == "N001"
+    assert sc["notices"][0]["is_pinned"] is True
+
+    detail_res = server_mod.get_notices(notice_id="N001")
+    assert detail_res.is_error is False
+    dsc = detail_res.structured_content
+    assert dsc["mode"] == "detail"
+    assert dsc["notice"]["title"] == "关于2026年补考安排的通知"
+    assert "补考将于下周举行" in dsc["notice"]["content"]
+
+
+def test_get_school_calendar_and_term_start_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session_file = tmp_path / ".session.json"
+    session_file.write_text(json.dumps({"cookies": {"JSESSIONID": "ok"}}), encoding="utf-8")
+
+    cal_page = "<select id='xnxqdm'><option value='202601' selected>2026-2027-1</option></select>"
+    cal_json = {
+        "code": 0,
+        "data": [
+            [
+                [{"type": "head", "value": "周次"}],
+                [
+                    {"type": "zc", "value": "1"},
+                    {"type": "day", "fullText": "2026-08-30", "zt": "1", "bz": ""},
+                    {"type": "day", "fullText": "2026-08-31", "zt": "1", "bz": "正式上课"},
+                ],
+            ],
+            [
+                [{"type": "head", "value": "周次"}],
+                [
+                    {"type": "zc", "value": "1"},
+                    {"type": "day", "fullText": "2026-09-01", "zt": "1", "bz": ""},
+                    {"type": "day", "fullText": "2026-09-05", "zt": "0", "bz": "周末"},
+                ],
+            ],
+        ],
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/student/xlxx/xlxxlist.page":
+            return httpx.Response(200, text=cal_page)
+        if request.url.path == "/new/xlxx/data":
+            return httpx.Response(200, json=cal_json)
+        return httpx.Response(404)
+
+    test_client = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+    test_cache = LocalCache(db_path=tmp_path / ".cache.db")
+    monkeypatch.setattr(server_mod, "_client", test_client)
+    monkeypatch.setattr(server_mod, "_cache", test_cache)
+
+    res = server_mod.get_school_calendar()
+    assert res.is_error is False
+    sc = res.structured_content
+    assert sc["term_code"] == "202601"
+    assert sc["term_start_date"] == "2026-08-31"
+    assert sc["total_weeks"] == 1
+    assert sc["weeks"][0]["start_date"] == "2026-08-30"
+    assert sc["weeks"][0]["end_date"] == "2026-09-05"
+    assert sc["weeks"][0]["teaching_days"] == 3
+    assert sc["weeks"][0]["rest_days"] == 1
+    assert len(sc["special_days"]) == 2
+
+    # Verify term_start_date was synced into local cache for get_schedule
+    synced, _, _ = test_cache.get("term_start_date:202601", 3600)
+    assert synced == "2026-08-31"
+
+
+def test_get_graduation_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    session_file = tmp_path / ".session.json"
+    session_file.write_text(json.dumps({"cookies": {"JSESSIONID": "ok"}}), encoding="utf-8")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/new/desktop":
+            return httpx.Response(200, text="<html>desktop</html>")
+        if request.url.path == "/new/desktop/xsxxqk":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "jxjhdm": "1008153",
+                        "jhlxmc": "培养方案",
+                        "syzymc": "信息管理与信息系统",
+                        "cjsj": "2026-12-03 16:48:24",
+                        "tjmc1": "通识教育类&#xff08;含核心&#xff09;学分大于等于4学分",
+                        "yqxf1": 4,
+                        "tjz1": 5,
+                        "tjmc2": "限选学分大于等于15学分",
+                        "yqxf2": 15,
+                        "tjz2": 11,
+                    }
+                ],
+            )
+        if request.url.path == "/new/student/xsjxjh/xsbysh.page":
+            return httpx.Response(200, text="<html>audit</html>")
+        if request.url.path == "/new/student/xsjxjh/xsxfDatas":
+            return httpx.Response(
+                200,
+                json={
+                    "total": 2,
+                    "rows": [
+                        {"kcdlmc": "公共课", "xdfsmc": "必修", "jhnxf": 35.5, "jhwxf": 0},
+                        {"kcdlmc": "通识课", "xdfsmc": "任选", "jhnxf": 0, "jhwxf": 5},
+                    ],
+                },
+            )
+        if request.url.path == "/new/student/xsjxjh/xscjDatas":
+            return httpx.Response(
+                200,
+                json={
+                    "total": 3,
+                    "rows": [
+                        {
+                            "jkcbh": "C01",
+                            "jkcmc": "高等数学",
+                            "jxf": 4,
+                            "jxnxqmc": "2023-2024-1",
+                            "jkcdlmc": "公共课",
+                            "jxdfsmc": "必修",
+                            "djcj": "85",
+                            "cjdm": "101",
+                        },
+                        {
+                            "jkcbh": "C02",
+                            "jkcmc": "中国近现代史纲要",
+                            "jxf": 3,
+                            "jxnxqmc": "2023-2024-1",
+                            "jkcdlmc": "公共课",
+                            "jxdfsmc": "必修",
+                            "djcj": "57",
+                            "cjdm": "102",
+                        },
+                        {
+                            "jkcbh": "C03",
+                            "jkcmc": "毕业设计",
+                            "jxf": 8,
+                            "jxnxqmc": "2026-2027-2",
+                            "jkcdlmc": "专业实践课程",
+                            "jxdfsmc": "必修",
+                            "djcj": "",
+                            "cjdm": "",
+                        },
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    test_client = WyuJwxtClient(
+        session_file=session_file,
+        base_url=DEFAULT_BASE_URL,
+        transport=httpx.MockTransport(handler),
+    )
+    test_cache = LocalCache(db_path=tmp_path / ".cache.db")
+    monkeypatch.setattr(server_mod, "_client", test_client)
+    monkeypatch.setattr(server_mod, "_cache", test_cache)
+
+    res = server_mod.get_graduation_progress(include_course_details=False)
+    assert res.is_error is False
+    sc = res.structured_content
+    assert sc["major"] == "信息管理与信息系统"
+    assert sc["summary"]["total_earned_credits"] == 40.5
+    assert sc["summary"]["requirements_met"] == 1
+    assert sc["summary"]["requirements_unmet"] == 1
+    assert sc["unmet_requirements"][0]["remaining_credits"] == 4.0
+    assert sc["requirements"][0]["description"] == "通识教育类（含核心）学分大于等于4学分"
+    assert len(sc["failed_courses"]) == 1
+    assert sc["failed_courses"][0]["course_name"] == "中国近现代史纲要"
+    assert len(sc["unstudied_required_courses"]) == 1
+    assert sc["unstudied_required_courses"][0]["course_name"] == "毕业设计"
+    assert "courses" not in sc
+
+    # With include_course_details=True (hits cache)
+    res_full = server_mod.get_graduation_progress(include_course_details=True)
+    assert len(res_full.structured_content["courses"]) == 3

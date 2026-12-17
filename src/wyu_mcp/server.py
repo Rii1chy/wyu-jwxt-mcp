@@ -25,6 +25,8 @@ from .client import (
     WyuJwxtClient,
     WyuJwxtError,
     build_term_code,
+    calculate_leave_duration,
+    infer_term_for_date,
     resolve_env_term_start_date,
     validate_base_url,
 )
@@ -105,16 +107,38 @@ FITNESS_TTL = 6 * 3600
 EXAMS_TTL = 3 * 3600
 INFO_TTL = 24 * 3600
 LEAVE_TTL = 5 * 60
+NOTICES_TTL = 3600
+CALENDAR_TTL = 7 * 24 * 3600
+GRADUATION_TTL = 24 * 3600
+
+# Standard Wuyi University 12-period daily timetable (HH:MM) for leave-vs-course matching
+_WYU_PERIOD_TIMES: dict[int, tuple[str, str]] = {
+    1: ("08:30", "09:15"),
+    2: ("09:20", "10:05"),
+    3: ("10:25", "11:10"),
+    4: ("11:15", "12:00"),
+    5: ("14:40", "15:25"),
+    6: ("15:30", "16:15"),
+    7: ("16:30", "17:15"),
+    8: ("17:20", "18:05"),
+    9: ("19:30", "20:15"),
+    10: ("20:20", "21:05"),
+    11: ("21:15", "22:00"),
+    12: ("22:05", "22:50"),
+}
 
 mcp = MCPServer(
     "wyu-jwxt",
     instructions=(
         "五邑大学教务管理系统（https://jxgl.wyu.edu.cn/）查询与可选请假服务。"
         "支持课表（含学期起始日/当前周次/课程日期与时间冲突检测）、课程成绩（含变动检测）、"
-        "体测成绩、考试安排（含倒计时）、学籍信息（默认脱敏）、请假记录（含待审核汇总）及会话保活。"
+        "体测成绩、考试安排（含倒计时）、学籍信息（默认脱敏）、请假记录（含待审核汇总）、"
+        "请假冲突预览、请假提交/修改/撤销、教务公告、官方校历、培养方案与毕业学分进度核查及会话保活。"
         "登录统一采用两步对话式登录：先调用 `start_login` 获取 4 位图形验证码图片，引导用户回复验证码后"
         "调用 `complete_login` 完成登录（首次登录可传入学号/密码并设置 save_credentials=true 保存凭据，"
         "后续重登只需 4 位验证码）。"
+        "【请假工作流指引】提交请假前优先调用 `preview_leave_impact` 帮用户核对受影响课程和任课教师，"
+        "确认后再调用 `apply_leave`，并主动为受影响的任课教师生成简洁礼貌的请假说明文案供用户直接发送。"
         "【对外回复规范】面向普通大学生用户，回复必须通俗、简短、友好；严禁向用户暴露内部工具/函数名、"
         "本地文件路径（如 .env）、文件权限（如 600）或环境变量名，也不要主动讲解手动编辑本地文件"
         "（仅在用户主动询问密码安全或本地配置方式时再说明）。"
@@ -1003,6 +1027,327 @@ def apply_leave(
         return _error_tool_result(exc, include_ok=True)
 
 
+def _period_window_minutes(start_period: int, end_period: int) -> tuple[int, int]:
+    """Convert inclusive period numbers (1..12) to (start_min, end_min) in minutes since midnight."""
+    s_hhmm = _WYU_PERIOD_TIMES.get(start_period, ("08:00", "08:45"))[0]
+    e_hhmm = _WYU_PERIOD_TIMES.get(end_period, ("22:05", "22:50"))[1]
+    s_min = _parse_hhmm(s_hhmm)
+    e_min = _parse_hhmm(e_hhmm)
+    return (s_min if s_min is not None else 8 * 60, e_min if e_min is not None else 23 * 60)
+
+
+def _leave_slot_for_day(
+    target_day: date,
+    d_start: date,
+    start_period: int,
+    d_end: date,
+    end_period: int,
+) -> tuple[int, int]:
+    """Return inclusive (p_start, p_end) covered by the leave on target_day."""
+    p_start = start_period if target_day == d_start else 1
+    p_end = end_period if target_day == d_end else 12
+    return p_start, p_end
+
+
+def _find_overlapping_leaves(
+    applications: list[dict[str, Any]],
+    d_start: date,
+    start_period: int,
+    d_end: date,
+    end_period: int,
+) -> list[dict[str, Any]]:
+    """Return active (non-rejected/non-returned) leaves that overlap the requested period window."""
+    req_start_key = (d_start.isoformat(), start_period)
+    req_end_key = (d_end.isoformat(), end_period)
+    conflicts: list[dict[str, Any]] = []
+    for app in applications:
+        status_code = str(app.get("audit_status_code") or "").strip()
+        status_name = str(app.get("audit_status") or "").strip()
+        if status_code in {"0", "4"} or status_name in {"退回", "审核不通过"}:
+            continue
+        a_start = str(app.get("start_date") or "").strip()[:10]
+        a_end = str(app.get("end_date") or "").strip()[:10]
+        if not a_start or not a_end:
+            continue
+        try:
+            a_sp = int(str(app.get("start_period") or "1").strip())
+            a_ep = int(str(app.get("end_period") or "12").strip())
+        except ValueError:
+            a_sp, a_ep = 1, 12
+        if (a_start, a_sp) <= req_end_key and req_start_key <= (a_end, a_ep):
+            conflicts.append(
+                {
+                    "application_id": app.get("application_id", ""),
+                    "leave_type": app.get("leave_type", ""),
+                    "start_date": a_start,
+                    "start_period": f"{a_sp:02d}",
+                    "end_date": a_end,
+                    "end_period": f"{a_ep:02d}",
+                    "audit_status": status_name or status_code,
+                    "reason": app.get("reason", ""),
+                }
+            )
+    return conflicts
+
+
+@mcp.tool()
+def preview_leave_impact(
+    start_date: str,
+    start_period: int,
+    end_date: str,
+    end_period: int,
+    academic_year: int | None = None,
+    semester: int | None = None,
+    force_refresh: bool = False,
+) -> types.CallToolResult:
+    """请假前自动冲突预览：对照个人课表与已有请假记录，列出受影响的课程和任课教师。
+
+    建议在调用 apply_leave 提交请假前先调用此工具，向学生展示会错过哪几节课、任课老师是谁，
+    并可直接据此为对应任课老师生成礼貌的请假说明文案。
+
+    Args:
+        start_date: 请假起始日期，格式 YYYY-MM-DD（如 "2026-12-18"）。
+        start_period: 起始节次（包含），1 到 12 之间的整数。
+        end_date: 请假结束日期，格式 YYYY-MM-DD（如 "2026-12-18"）。
+        end_period: 结束节次（包含），1 到 12 之间的整数。
+        academic_year: 可选，学年起始年份；与 semester 同时省略时根据 start_date 自动推断。
+        semester: 可选，学期编号（1 或 2）；与 academic_year 同时省略时根据 start_date 自动推断。
+        force_refresh: 是否跳过本地缓存强制刷新课表与请假列表，默认 False。
+    """
+    if (academic_year is None) != (semester is None):
+        return _tool_error_result(
+            {
+                "error": "academic_year 和 semester 必须同时提供，或同时省略以自动推断当前学期。",
+                "error_type": "invalid_arguments",
+            }
+        )
+
+    try:
+        ts_str, qjxss = calculate_leave_duration(
+            start_date=start_date,
+            start_period=start_period,
+            end_date=end_date,
+            end_period=end_period,
+        )
+        d_start = date.fromisoformat(start_date.strip())
+        d_end = date.fromisoformat(end_date.strip())
+    except ValueError as exc:
+        return _error_tool_result(exc)
+
+    if academic_year is None or semester is None:
+        academic_year, semester = infer_term_for_date(d_start)
+    try:
+        xnxqdm = build_term_code(academic_year, semester)
+    except ValueError as exc:
+        return _error_tool_result(exc)
+
+    # 1. Fetch full-term schedule (prefer cache)
+    schedule_cache_key = f"schedule:{academic_year}:{semester}:all"
+    term_start_cache_key = f"term_start_date:{xnxqdm}"
+    cached_term_start, _, _ = _cache.get(term_start_cache_key, TERM_START_TTL)
+    env_term_start = resolve_env_term_start_date(xnxqdm)
+    effective_cached_start = env_term_start or (
+        str(cached_term_start) if isinstance(cached_term_start, str) and cached_term_start else None
+    )
+
+    def _fetch_schedule() -> list[dict[str, Any]]:
+        courses, detected_start = _client.get_schedule_with_meta(
+            academic_year,
+            semester,
+            week=None,
+            cached_term_start_date=effective_cached_start,
+        )
+        if detected_start:
+            _cache.set(term_start_cache_key, detected_start)
+        courses.sort(key=lambda c: (c.weekday, c.start_time, c.name))
+        return [c.model_dump() for c in courses]
+
+    sched_res = _fetch_with_cache(schedule_cache_key, SCHEDULE_TTL, force_refresh, _fetch_schedule)
+    if "error" in sched_res:
+        return _tool_error_result(sched_res)
+
+    latest_cached_start, _, _ = _cache.get(term_start_cache_key, TERM_START_TTL)
+    term_start_date = env_term_start or (
+        str(latest_cached_start)
+        if isinstance(latest_cached_start, str) and latest_cached_start
+        else effective_cached_start
+    )
+
+    # Fallback: try official school calendar if term_start_date is still unknown
+    if term_start_date is None:
+        try:
+            cal = _client.get_school_calendar(academic_year, semester)
+            if cal.term_start_date:
+                term_start_date = cal.term_start_date
+                _cache.set(term_start_cache_key, term_start_date)
+        except WyuJwxtError:
+            pass
+
+    courses_with_dates = _attach_course_dates(sched_res["data"], term_start_date, week_filter=None)
+
+    # Build day-by-day leave window map
+    affected_courses: list[dict[str, Any]] = []
+    cur = d_start
+    leave_windows: dict[str, tuple[int, int, int, int]] = {}
+    while cur <= d_end:
+        ps, pe = _leave_slot_for_day(cur, d_start, start_period, d_end, end_period)
+        s_min, e_min = _period_window_minutes(ps, pe)
+        leave_windows[cur.isoformat()] = (ps, pe, s_min, e_min)
+        cur += timedelta(days=1)
+
+    for course in courses_with_dates:
+        c_dates = course.get("dates") or ([course["date"]] if course.get("date") else [])
+        c_start_min = _parse_hhmm(course.get("start_time"))
+        c_end_min = _parse_hhmm(course.get("end_time"))
+        for c_date in c_dates:
+            if c_date not in leave_windows:
+                continue
+            ps, pe, l_start_min, l_end_min = leave_windows[c_date]
+            if c_start_min is not None and c_end_min is not None:
+                if not (c_start_min < l_end_min and l_start_min < c_end_min):
+                    continue
+            affected_courses.append(
+                {
+                    "date": c_date,
+                    "weekday": course.get("weekday"),
+                    "weekday_name": course.get("weekday_name", ""),
+                    "course_name": course.get("name", ""),
+                    "teacher": course.get("teacher", ""),
+                    "classroom": course.get("classroom", ""),
+                    "start_time": course.get("start_time", ""),
+                    "end_time": course.get("end_time", ""),
+                    "leave_periods_covered": f"{ps:02d}-{pe:02d}",
+                }
+            )
+
+    affected_courses.sort(key=lambda x: (x["date"], x["start_time"], x["course_name"]))
+
+    # Group by teacher for easy notification drafting
+    teachers_map: dict[str, list[dict[str, Any]]] = {}
+    for item in affected_courses:
+        raw_teacher = str(item.get("teacher") or "").strip() or "未标注教师"
+        for t_name in [t.strip() for t in raw_teacher.replace("，", ",").split(",") if t.strip()]:
+            teachers_map.setdefault(t_name, []).append(
+                {
+                    "date": item["date"],
+                    "weekday_name": item["weekday_name"],
+                    "course_name": item["course_name"],
+                    "time": f"{item['start_time']}-{item['end_time']}".strip("-"),
+                    "classroom": item["classroom"],
+                }
+            )
+
+    teachers_to_notify = [
+        {"teacher": t_name, "affected_course_count": len(c_list), "courses": c_list}
+        for t_name, c_list in teachers_map.items()
+    ]
+
+    # 2. Check existing leave conflicts (best effort; do not fail whole preview if leave list unavailable)
+    leave_conflicts: list[dict[str, Any]] = []
+    leave_check_warning: str | None = None
+    leave_res = _fetch_with_cache(
+        "leave:p1:r50",
+        LEAVE_TTL,
+        force_refresh,
+        lambda: {
+            "total": (res_pair := _client.get_leave_applications(page=1, page_size=50))[1],
+            "items": [it.model_dump() for it in res_pair[0]],
+        },
+    )
+    if "error" not in leave_res:
+        leave_conflicts = _find_overlapping_leaves(
+            leave_res["data"].get("items", []),
+            d_start,
+            start_period,
+            d_end,
+            end_period,
+        )
+    else:
+        leave_check_warning = f"未能核对已有请假冲突：{leave_res['error']}"
+
+    warnings: list[str] = []
+    if term_start_date is None:
+        warnings.append("未能确定本学期开学第一周周一日期，无法将课表精确映射到具体日期。")
+    if leave_check_warning:
+        warnings.append(leave_check_warning)
+
+    return _tool_ok_result(
+        {
+            "term": f"{academic_year}-{academic_year + 1}-{semester}",
+            "term_start_date": term_start_date,
+            "leave_window": {
+                "start_date": d_start.isoformat(),
+                "start_period": f"{start_period:02d}",
+                "end_date": d_end.isoformat(),
+                "end_period": f"{end_period:02d}",
+                "days": float(ts_str),
+                "hours": qjxss,
+            },
+            "affected_course_count": len(affected_courses),
+            "affected_courses": affected_courses,
+            "teachers_to_notify": teachers_to_notify,
+            "existing_leave_conflict_count": len(leave_conflicts),
+            "existing_leave_conflicts": leave_conflicts,
+            **({"warnings": warnings} if warnings else {}),
+            **_cache_meta(sched_res),
+        }
+    )
+
+
+def update_leave(
+    application_id: str,
+    start_date: str | None = None,
+    start_period: int | None = None,
+    end_date: str | None = None,
+    end_period: int | None = None,
+    reason: str | None = None,
+    leave_type: str | None = None,
+    leave_campus: bool | None = None,
+    off_campus_housing: bool | None = None,
+    teacher_code: str | None = None,
+    attachment_path: str | None = None,
+    clear_attachment: bool = False,
+) -> types.CallToolResult:
+    """修改一条未审核或退回状态的学生请假申请（支持增量更新，未传字段自动保留原值）。
+
+    默认已启用此写工具；如需只读模式，可设置环境变量 WYU_ENABLE_WRITE=false 关闭。
+    修改前会自动核验申请是否存在且处于可修改状态（未审核/退回），拦截已审核通过/审核中的申请。
+
+    Args:
+        application_id: 请假申请单号（即 get_leave_applications 返回的 application_id / sqdm）。
+        start_date: 可选，新的请假起始日期（YYYY-MM-DD）；不传保留原值。
+        start_period: 可选，新的起始节次（1~12）；不传保留原值。
+        end_date: 可选，新的请假结束日期（YYYY-MM-DD）；不传保留原值。
+        end_period: 可选，新的结束节次（1~12）；不传保留原值。
+        reason: 可选，新的请假原因（最多 300 字）；不传保留原值。
+        leave_type: 可选，新的请假类型（"事假"/"病假"/"竞训" 或 "01"/"02"/"03"）；不传保留原值。
+        leave_campus: 可选，是否离校；不传保留原值。
+        off_campus_housing: 可选，是否校外住宿；不传保留原值。
+        teacher_code: 可选，带队教师代码（竞训类型必填）；不传保留原值。
+        attachment_path: 可选，新上传的证明材料本地路径；不传则保留原附件。
+        clear_attachment: 是否清除原有附件，默认 False。
+    """
+    try:
+        res = _client.update_leave(
+            application_id=application_id,
+            start_date=start_date,
+            start_period=start_period,
+            end_date=end_date,
+            end_period=end_period,
+            reason=reason,
+            leave_type=leave_type,
+            leave_campus=leave_campus,
+            off_campus_housing=off_campus_housing,
+            teacher_code=teacher_code,
+            attachment_path=attachment_path,
+            clear_attachment=clear_attachment,
+        )
+        _cache.clear()
+        return _tool_ok_result(res)
+    except (ValueError, SessionExpiredError, WyuJwxtError) as exc:
+        return _error_tool_result(exc, include_ok=True)
+
+
 def delete_leave(application_id: str) -> types.CallToolResult:
     """撤销/删除一条未审核或退回状态的学生请假申请。
 
@@ -1022,7 +1367,198 @@ def delete_leave(application_id: str) -> types.CallToolResult:
 
 if ENABLE_WRITE:
     mcp.tool()(apply_leave)
+    mcp.tool()(update_leave)
     mcp.tool()(delete_leave)
+
+
+@mcp.tool()
+def get_notices(
+    keyword: str = "",
+    notice_id: str | None = None,
+    page: int = 1,
+    page_size: int = 10,
+    force_refresh: bool = False,
+) -> types.CallToolResult:
+    """查询五邑大学教务系统通知公告列表或单条公告正文。
+
+    Args:
+        keyword: 可选，按标题关键词筛选公告（如 "补考"、"选课"、"放假"）。
+        notice_id: 可选，传入某条公告的 notice_id（ggtzdm）时直接拉取该公告的完整正文内容。
+        page: 列表页码，从 1 开始，默认 1（仅在未传 notice_id 时生效）。
+        page_size: 每页返回条数（1~50），默认 10（仅在未传 notice_id 时生效）。
+        force_refresh: 是否跳过本地缓存强制从教务系统刷新，默认 False。
+    """
+    if notice_id is not None and notice_id.strip():
+        cleaned_id = notice_id.strip()
+        cache_key = f"notice_detail:{cleaned_id}"
+        res = _fetch_with_cache(
+            cache_key,
+            NOTICES_TTL,
+            force_refresh,
+            lambda: _client.get_notice_detail(cleaned_id).model_dump(),
+        )
+        if "error" in res:
+            return _tool_error_result(res)
+        return _tool_ok_result(
+            {
+                "mode": "detail",
+                **_cache_meta(res),
+                "notice": res["data"],
+            }
+        )
+
+    if page < 1:
+        return _error_tool_result(ValueError("page 必须 >= 1"))
+    if page_size < 1 or page_size > 50:
+        return _error_tool_result(ValueError("page_size 必须在 1 到 50 之间"))
+
+    cleaned_kw = keyword.strip()
+    cache_key = f"notices:kw:{cleaned_kw}"
+    res = _fetch_with_cache(
+        cache_key,
+        NOTICES_TTL,
+        force_refresh,
+        lambda: [n.model_dump() for n in _client.get_notices(keyword=cleaned_kw)],
+    )
+    if "error" in res:
+        return _tool_error_result(res)
+
+    all_notices: list[dict[str, Any]] = res["data"]
+    start_idx = (page - 1) * page_size
+    sliced = all_notices[start_idx : start_idx + page_size]
+    return _tool_ok_result(
+        {
+            "mode": "list",
+            "keyword": cleaned_kw,
+            "page": page,
+            "page_size": page_size,
+            "total": len(all_notices),
+            "count": len(sliced),
+            **_cache_meta(res),
+            "notices": sliced,
+        }
+    )
+
+
+@mcp.tool()
+def get_school_calendar(
+    academic_year: int | None = None,
+    semester: int | None = None,
+    force_refresh: bool = False,
+) -> types.CallToolResult:
+    """获取五邑大学官方教学校历（含开学第一周周一、当前周次、各周起止日期与特殊日程备注）。
+
+    获取成功后会自动同步学期起始日（term_start_date）到本地缓存，提升课表与请假冲突预览的日期精度。
+
+    Args:
+        academic_year: 可选，学年起始年份（如 2026）；与 semester 同时省略时默认查询教务系统当前学期。
+        semester: 可选，学期编号（1 或 2）；与 academic_year 同时省略时默认查询教务系统当前学期。
+        force_refresh: 是否跳过本地缓存强制从教务系统刷新，默认 False。
+    """
+    if (academic_year is None) != (semester is None):
+        return _tool_error_result(
+            {
+                "error": "academic_year 和 semester 必须同时提供，或同时省略以查询当前学期校历。",
+                "error_type": "invalid_arguments",
+            }
+        )
+
+    if academic_year is not None and semester is not None:
+        try:
+            xnxqdm = build_term_code(academic_year, semester)
+        except ValueError as exc:
+            return _error_tool_result(exc)
+        cache_key = f"school_calendar:{xnxqdm}"
+    else:
+        cache_key = "school_calendar:current"
+
+    def _fetch() -> dict[str, Any]:
+        cal = _client.get_school_calendar(academic_year=academic_year, semester=semester)
+        if cal.term_start_date and cal.term_code:
+            _cache.set(f"term_start_date:{cal.term_code}", cal.term_start_date)
+        return cal.model_dump()
+
+    res = _fetch_with_cache(cache_key, CALENDAR_TTL, force_refresh, _fetch)
+    if "error" in res:
+        return _tool_error_result(res)
+
+    cal_data: dict[str, Any] = res["data"]
+    if cal_data.get("term_start_date") and cal_data.get("term_code"):
+        _cache.set(f"term_start_date:{cal_data['term_code']}", cal_data["term_start_date"])
+
+    today_date = date.today()
+    return _tool_ok_result(
+        {
+            "today": today_date.isoformat(),
+            "current_week": _compute_current_week(cal_data.get("term_start_date"), today_date),
+            **_cache_meta(res),
+            **cal_data,
+        }
+    )
+
+
+@mcp.tool()
+def get_graduation_progress(
+    include_course_details: bool = False,
+    force_refresh: bool = False,
+) -> types.CallToolResult:
+    """核查五邑大学个人培养方案与毕业学分进度（官方达标规则、分类学分汇总、未通过/未修必修课清单）。
+
+    Args:
+        include_course_details: 是否返回全部培养方案课程明细（默认 False，仅返回学分规则汇总及未通过/未修必修课清单以保持精简）。
+        force_refresh: 是否跳过本地缓存强制从教务系统刷新，默认 False。
+    """
+    cache_key = "graduation_progress"
+    res = _fetch_with_cache(
+        cache_key,
+        GRADUATION_TTL,
+        force_refresh,
+        lambda: _client.get_graduation_progress().model_dump(),
+    )
+    if "error" in res:
+        return _tool_error_result(res)
+
+    data: dict[str, Any] = res["data"]
+    requirements: list[dict[str, Any]] = data.get("requirements") or []
+    unmet_requirements = [r for r in requirements if not r.get("is_met")]
+    all_courses: list[dict[str, Any]] = data.get("courses") or []
+
+    passed_courses = [c for c in all_courses if c.get("status") == "passed"]
+    failed_courses = [c for c in all_courses if c.get("status") == "failed"]
+    unstudied_courses = [c for c in all_courses if c.get("status") == "unstudied"]
+    unstudied_required = [
+        c for c in unstudied_courses if "必修" in str(c.get("nature") or "")
+    ]
+
+    payload: dict[str, Any] = {
+        "plan_id": data.get("plan_id", ""),
+        "plan_type": data.get("plan_type", "培养方案"),
+        "major": data.get("major", ""),
+        "updated_at": data.get("updated_at", ""),
+        "summary": {
+            "total_earned_credits": data.get("total_earned_credits", 0.0),
+            "in_plan_earned_credits": data.get("in_plan_earned_credits", 0.0),
+            "out_of_plan_earned_credits": data.get("out_of_plan_earned_credits", 0.0),
+            "requirements_total": len(requirements),
+            "requirements_met": len(requirements) - len(unmet_requirements),
+            "requirements_unmet": len(unmet_requirements),
+            "plan_course_total": len(all_courses),
+            "passed_course_count": len(passed_courses),
+            "failed_course_count": len(failed_courses),
+            "unstudied_course_count": len(unstudied_courses),
+            "unstudied_required_count": len(unstudied_required),
+        },
+        "requirements": requirements,
+        "unmet_requirements": unmet_requirements,
+        "credit_categories": data.get("credit_categories") or [],
+        "failed_courses": failed_courses,
+        "unstudied_required_courses": unstudied_required,
+        **_cache_meta(res),
+    }
+    if include_course_details:
+        payload["courses"] = all_courses
+
+    return _tool_ok_result(payload)
 
 
 @mcp.tool()

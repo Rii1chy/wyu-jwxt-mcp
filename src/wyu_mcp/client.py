@@ -7,6 +7,7 @@ Authentication uses the two-step conversational CAPTCHA login flow.
 
 from __future__ import annotations
 
+import html as html_lib
 import json
 import mimetypes
 import os
@@ -22,7 +23,22 @@ import httpx
 from bs4 import BeautifulSoup
 
 from . import write_private_text
-from .models import Course, Exam, FitnessScore, Grade, LeaveApplication, StudentInfo
+from .models import (
+    CalendarSpecialDay,
+    CalendarWeek,
+    Course,
+    CreditCategorySummary,
+    Exam,
+    FitnessScore,
+    Grade,
+    GraduationProgress,
+    GraduationRequirement,
+    LeaveApplication,
+    Notice,
+    PlanCourseStatus,
+    SchoolCalendar,
+    StudentInfo,
+)
 
 DEFAULT_BASE_URL = "https://jxgl.wyu.edu.cn"
 ALLOWED_HOST = "jxgl.wyu.edu.cn"
@@ -207,6 +223,31 @@ def build_term_code(academic_year: int, semester: int) -> str:
     return f"{academic_year}{semester:02d}"
 
 
+def parse_term_code(term_code: str) -> tuple[int, int]:
+    """Parse a 6-digit WYU term code like '202601' into (2026, 1)."""
+    cleaned = str(term_code or "").strip()
+    if len(cleaned) != 6 or not cleaned.isdigit():
+        raise ValueError(f"无效的学年学期代码 '{term_code}'")
+    year = int(cleaned[:4])
+    semester = int(cleaned[4:])
+    if semester not in (1, 2):
+        raise ValueError(f"无效的学期编号 '{term_code}'")
+    return year, semester
+
+
+def infer_term_for_date(target_date: date | None = None) -> tuple[int, int]:
+    """Infer (academic_year, semester) for a calendar date.
+
+    WYU Semester 1 (Autumn) runs roughly Aug..Jan; Semester 2 (Spring) runs Feb..Jul.
+    """
+    d = target_date or date.today()
+    if 2 <= d.month <= 7:
+        return d.year - 1, 2
+    if d.month == 1:
+        return d.year - 1, 1
+    return d.year, 1
+
+
 def _build_schedule_date_range(academic_year: int, semester: int) -> tuple[str, str]:
     """Build the anchor week window required by getCalendarWeekDatas.
 
@@ -351,10 +392,23 @@ class WyuJwxtClient:
     LEAVE_ADD_PAGE = "/new/student/xsqjsq/add.page"
     LEAVE_ADD = "/new/student/xsqjsq/add"
     LEAVE_UPDATE_PAGE = "/new/student/xsqjsq/update.page"
+    LEAVE_UPDATE = "/new/student/xsqjsq/update"
     LEAVE_DELETE = "/new/student/xsqjsq/delete"
     TEACHER_COMBO = "/new/combo/teaCombo"
     UPLOAD_FILE = "/new/upload/upload"
     WELCOME_PAGE = "/new/welcome.page"
+    DESKTOP_PAGE = "/new/desktop"
+    DESKTOP_NEWS_PAGE = "/new/desktop/news"
+    DESKTOP_NEWS_DATA = "/new/desktop/newsData"
+    DESKTOP_NOTICE_DETAIL = "/new/desktop/ggtzview.page"
+    DESKTOP_STUDY_PROGRESS = "/new/desktop/xsxxqk"
+    CALENDAR_PAGE = "/new/student/xlxx/xlxxlist.page"
+    CALENDAR_DATA = "/new/xlxx/data"
+    PLAN_PAGE = "/new/student/xsjxjh/main.page"
+    PLAN_LIST_DATA = "/new/student/xsjxjh/xsjxjhDatas"
+    PLAN_AUDIT_PAGE = "/new/student/xsjxjh/xsbysh.page"
+    PLAN_CREDITS_DATA = "/new/student/xsjxjh/xsxfDatas"
+    PLAN_COURSES_DATA = "/new/student/xsjxjh/xscjDatas"
 
     def __init__(
         self,
@@ -1278,3 +1332,611 @@ class WyuJwxtClient:
             "deleted_application": target.model_dump(),
             "raw_response": result,
         }
+
+    @staticmethod
+    def _parse_update_form_defaults(update_html: str) -> dict[str, str]:
+        """Extract hidden/default fields (such as teadm, filename, filepath) from update.page."""
+        defaults: dict[str, str] = {}
+        soup = BeautifulSoup(update_html, "html.parser")
+        for tag in soup.find_all(["input", "select", "textarea"]):
+            name = str(tag.get("name") or tag.get("id") or "").strip()
+            if not name:
+                continue
+            val = str(tag.get("value") or "").strip()
+            if not val and tag.name == "textarea":
+                val = tag.get_text(strip=True)
+            if val:
+                defaults[name] = val
+
+        tea_match = re.search(r"var\s+teaDefaultVal\s*=\s*'([^']*)'", update_html)
+        if tea_match and tea_match.group(1).strip():
+            defaults["teadm"] = tea_match.group(1).strip()
+        fname_match = re.search(r"var\s+fname\s*=\s*'([^']*)'", update_html)
+        if fname_match and fname_match.group(1).strip():
+            defaults["filename"] = fname_match.group(1).strip()
+        return defaults
+
+    def _reconcile_update_transport_error(
+        self,
+        *,
+        application_id: str,
+        expected: dict[str, Any],
+        parse_warnings: list[str],
+        cause: Exception,
+    ) -> dict[str, Any]:
+        last_check_error: Exception | None = None
+        for delay in _RECONCILE_BACKOFFS:
+            if delay > 0:
+                time.sleep(delay)
+            try:
+                latest = self._find_leave_by_id(application_id)
+            except SessionExpiredError:
+                raise
+            except WyuJwxtError as check_exc:
+                last_check_error = check_exc
+                continue
+
+            if latest is not None and (
+                latest.start_date == expected["start_date"]
+                and latest.end_date == expected["end_date"]
+                and latest.start_period.zfill(2) == expected["start_period"]
+                and latest.end_period.zfill(2) == expected["end_period"]
+                and latest.reason.strip() == expected["reason"]
+                and latest.leave_type_code == expected["leave_type_code"]
+            ):
+                return {
+                    "ok": True,
+                    "reconciled": True,
+                    "reconciled_after_timeout": isinstance(cause.__cause__, httpx.TimeoutException),
+                    "message": (
+                        "修改请假请求传输中断或超时，但回查请假列表确认该申请"
+                        f"（ID={application_id}）已成功更新。"
+                    ),
+                    "updated_application": latest.model_dump(),
+                    **({"warnings": parse_warnings} if parse_warnings else {}),
+                }
+            raise WyuJwxtError(
+                f"修改请假请求传输中断或超时，回查请假列表该申请（ID={application_id}）尚未更新，可安全重试。"
+            ) from cause
+
+        raise WyuJwxtError(
+            f"修改请假请求传输中断或超时，且多次回查请假列表均失败（{last_check_error}）。"
+            f"修改结果不确定，请稍后调用 get_leave_applications 核对（ID={application_id}）。"
+        ) from cause
+
+    def update_leave(
+        self,
+        application_id: str,
+        *,
+        start_date: str | None = None,
+        start_period: int | None = None,
+        end_date: str | None = None,
+        end_period: int | None = None,
+        reason: str | None = None,
+        leave_type: str | None = None,
+        leave_campus: bool | None = None,
+        off_campus_housing: bool | None = None,
+        teacher_code: str | None = None,
+        attachment_path: str | None = None,
+        clear_attachment: bool = False,
+    ) -> dict[str, Any]:
+        """Update a pending or returned leave application via /new/student/xsqjsq/update."""
+        cleaned_id = application_id.strip()
+        if not cleaned_id:
+            raise ValueError("请假申请单号 application_id 不能为空")
+        self._load_cookies()
+
+        target = self._find_leave_by_id(cleaned_id)
+        if target is None:
+            raise WyuJwxtError(f"未找到请假申请记录（ID={cleaned_id}），无法修改。")
+        if not self._is_deletable_leave(target):
+            status_label = target.audit_status or target.audit_status_code or "未知状态"
+            raise WyuJwxtError(
+                f"请假申请（ID={cleaned_id}）当前状态为“{status_label}”，"
+                "仅允许修改“未审核”或“退回”状态的申请。"
+            )
+
+        update_referer = f"{self.base_url}{self.LEAVE_UPDATE_PAGE}?action=1&pk={cleaned_id}"
+        with self._make_client() as client:
+            update_html = self._get_text(
+                client,
+                self.LEAVE_UPDATE_PAGE,
+                params={"action": "1", "pk": cleaned_id},
+                referer=f"{self.base_url}{self.LEAVE_PAGE}",
+            )
+            total_periods, maxts, used_ts, parse_warnings = self._parse_leave_form_constraints(update_html)
+            form_defaults = self._parse_update_form_defaults(update_html)
+
+            eff_start_date = (start_date if start_date is not None else target.start_date).strip()
+            eff_end_date = (end_date if end_date is not None else target.end_date).strip()
+            eff_start_period = (
+                int(start_period)
+                if start_period is not None
+                else int(target.start_period or 1)
+            )
+            eff_end_period = (
+                int(end_period)
+                if end_period is not None
+                else int(target.end_period or 1)
+            )
+            eff_reason = reason if reason is not None else target.reason
+            eff_leave_type = (
+                leave_type
+                if leave_type is not None
+                else (target.leave_type_code or target.leave_type or "事假")
+            )
+            eff_leave_campus = target.leave_campus if leave_campus is None else leave_campus
+            eff_off_campus = (
+                target.off_campus_housing if off_campus_housing is None else off_campus_housing
+            )
+            eff_teacher_code = (
+                teacher_code.strip()
+                if teacher_code is not None
+                else form_defaults.get("teadm", "")
+            )
+
+            cleaned_reason, qjlxdm = self._validate_leave_inputs(
+                eff_reason, eff_leave_type, eff_teacher_code
+            )
+            ts, qjxss = calculate_leave_duration(
+                start_date=eff_start_date,
+                start_period=eff_start_period,
+                end_date=eff_end_date,
+                end_period=eff_end_period,
+                total_periods_per_day=total_periods,
+            )
+
+            if maxts is not None and used_ts is not None:
+                prev_days_int = int(target.days) if target.days is not None else 0
+                adjusted_used = max(0, used_ts - prev_days_int)
+                if int(float(ts)) + adjusted_used > maxts:
+                    raise WyuJwxtError(
+                        f"已超出本学期最大请假天数（最大 {maxts} 天，扣除原申请后已请假 {adjusted_used} 天，本次 {ts} 天）"
+                    )
+
+            if clear_attachment:
+                filename, filepath = "", ""
+            elif attachment_path:
+                filename, filepath = self._upload_leave_attachment(
+                    client, Path(attachment_path), referer=update_referer
+                )
+            else:
+                filename = target.attachment_name or form_defaults.get("filename", "")
+                filepath = target.attachment_path or form_defaults.get("uploadFile", "")
+
+            s_period, e_period = f"{eff_start_period:02d}", f"{eff_end_period:02d}"
+            post_data: dict[str, Any] = {
+                "action": "1",
+                "pk": cleaned_id,
+                "qsrq": eff_start_date,
+                "jsrq": eff_end_date,
+                "qsjcdm": s_period,
+                "jsjcdm": e_period,
+                "qjxss": str(qjxss),
+                "qjlxdm": qjlxdm,
+                "ts": ts,
+                "bz": cleaned_reason,
+                "sflx": "0" if eff_leave_campus else "1",
+                "sfxwzs": "0" if eff_off_campus else "1",
+                "filename": filename,
+                "filepath": filepath,
+            }
+            if qjlxdm == "03":
+                post_data["teadm"] = eff_teacher_code
+
+            expected_state = {
+                "start_date": eff_start_date,
+                "start_period": s_period,
+                "end_date": eff_end_date,
+                "end_period": e_period,
+                "reason": cleaned_reason,
+                "leave_type_code": qjlxdm,
+            }
+
+            try:
+                result = self._post_json(
+                    client,
+                    self.LEAVE_UPDATE,
+                    data=post_data,
+                    referer=update_referer,
+                    retry=False,
+                )
+            except WyuJwxtError as exc:
+                if isinstance(exc.__cause__, httpx.TransportError):
+                    return self._reconcile_update_transport_error(
+                        application_id=cleaned_id,
+                        expected=expected_state,
+                        parse_warnings=parse_warnings,
+                        cause=exc,
+                    )
+                raise
+
+        self._touch_session_verified()
+        latest = self._find_leave_by_id(cleaned_id)
+        return {
+            "ok": True,
+            "message": str(result.get("message") or "修改申请成功"),
+            **({"warnings": parse_warnings} if parse_warnings else {}),
+            "previous_application": target.model_dump(),
+            "updated_application": latest.model_dump() if latest is not None else None,
+            "submitted": {
+                "application_id": cleaned_id,
+                "start_date": eff_start_date,
+                "start_period": s_period,
+                "end_date": eff_end_date,
+                "end_period": e_period,
+                "days": float(ts),
+                "hours": qjxss,
+                "leave_type_code": qjlxdm,
+                "leave_campus": eff_leave_campus,
+                "off_campus_housing": eff_off_campus,
+                "reason": cleaned_reason,
+                "attachment_name": filename,
+            },
+            "raw_response": result,
+        }
+
+    def get_notices(self, keyword: str = "") -> list[Notice]:
+        """Fetch academic announcements from /new/desktop/newsData."""
+        self._load_cookies()
+        cleaned_kw = keyword.strip()
+        referer = f"{self.base_url}{self.DESKTOP_NEWS_PAGE}"
+
+        with self._make_client() as client:
+            self._get_text(
+                client,
+                self.DESKTOP_NEWS_PAGE,
+                referer=f"{self.base_url}{self.DESKTOP_PAGE}",
+            )
+            payload = self._post_json(
+                client,
+                self.DESKTOP_NEWS_DATA,
+                data={"bt": cleaned_kw},
+                referer=referer,
+            )
+
+        self._touch_session_verified()
+        rows = payload.get("data") if isinstance(payload, dict) else payload
+        if not isinstance(rows, list):
+            rows = []
+        return [Notice.from_raw(row) for row in rows if isinstance(row, dict)]
+
+    def get_notice_detail(self, notice_id: str) -> Notice:
+        """Fetch full text content of a specific notice via /new/desktop/ggtzview.page."""
+        cleaned_id = notice_id.strip()
+        if not cleaned_id:
+            raise ValueError("公告 ID（notice_id）不能为空")
+        self._load_cookies()
+        referer = f"{self.base_url}{self.DESKTOP_NEWS_PAGE}"
+
+        with self._make_client() as client:
+            page_html = self._get_text(
+                client,
+                self.DESKTOP_NOTICE_DETAIL,
+                params={"ggtzdm": cleaned_id},
+                referer=referer,
+            )
+
+        soup = BeautifulSoup(page_html, "html.parser")
+        for tag in soup(["script", "style", "noscript"]):
+            tag.decompose()
+
+        title = ""
+        for selector in ("h1", "h2", "h3", ".title", ".notice-title", ".layui-card-header"):
+            node = soup.select_one(selector)
+            if node and node.get_text(strip=True):
+                title = node.get_text(strip=True)
+                break
+
+        published_at = ""
+        date_match = re.search(r"\d{4}-\d{2}-\d{2}(?:\s+\d{2}:\d{2}(?::\d{2})?)?", soup.get_text(" ", strip=True))
+        if date_match:
+            published_at = date_match.group(0)
+
+        body_node = (
+            soup.select_one(".layui-card-body")
+            or soup.select_one("#content")
+            or soup.select_one(".content")
+            or soup.body
+            or soup
+        )
+        lines = [line.strip() for line in body_node.get_text("\n").splitlines() if line.strip()]
+        content = "\n".join(lines)
+
+        self._touch_session_verified()
+        return Notice(
+            notice_id=cleaned_id,
+            title=title or f"公告 {cleaned_id}",
+            published_at=published_at,
+            summary=content[:120] + ("..." if len(content) > 120 else ""),
+            content=content,
+        )
+
+    @staticmethod
+    def _parse_calendar_matrix(term_code: str, months_data: list[Any]) -> SchoolCalendar:
+        """Parse /new/xlxx/data month matrix into a structured SchoolCalendar."""
+        year, semester = parse_term_code(term_code)
+        term_label = f"{year}-{year + 1}-{semester}"
+
+        # week_num -> {iso_date: is_teaching_day}
+        week_days: dict[int, dict[str, bool]] = {}
+        special_by_date: dict[str, CalendarSpecialDay] = {}
+        all_dates: set[str] = set()
+
+        for month_block in months_data:
+            if not isinstance(month_block, list):
+                continue
+            for row in month_block:
+                if not isinstance(row, list) or not row:
+                    continue
+                first_cell = row[0] if isinstance(row[0], dict) else {}
+                if first_cell.get("type") != "zc":
+                    continue
+                try:
+                    week_num = int(str(first_cell.get("value") or "").strip())
+                except ValueError:
+                    continue
+                if week_num < 1:
+                    continue
+
+                bucket = week_days.setdefault(week_num, {})
+                for cell in row[1:]:
+                    if not isinstance(cell, dict) or cell.get("type") != "day":
+                        continue
+                    iso_date = str(cell.get("fullText") or "").strip()[:10]
+                    if not iso_date:
+                        continue
+                    try:
+                        date.fromisoformat(iso_date)
+                    except ValueError:
+                        continue
+                    is_teaching = str(cell.get("zt") or "").strip() == "1"
+                    bucket[iso_date] = is_teaching
+                    all_dates.add(iso_date)
+
+                    remark = html_lib.unescape(str(cell.get("bz") or "")).strip()
+                    if remark:
+                        special_by_date[iso_date] = CalendarSpecialDay(
+                            date=iso_date,
+                            week=week_num,
+                            is_teaching_day=is_teaching,
+                            remark=remark,
+                        )
+
+        weeks: list[CalendarWeek] = []
+        term_start_date: str | None = None
+        for week_num in sorted(week_days.keys()):
+            day_map = week_days[week_num]
+            if not day_map:
+                continue
+            sorted_dates = sorted(day_map.keys())
+            monday_date = ""
+            for d_str in sorted_dates:
+                if date.fromisoformat(d_str).weekday() == 0:
+                    monday_date = d_str
+                    break
+            if not monday_date:
+                # Fallback: infer Monday from the earliest date in this week
+                first_d = date.fromisoformat(sorted_dates[0])
+                monday_date = (first_d - timedelta(days=first_d.weekday())).isoformat()
+
+            if week_num == 1:
+                term_start_date = monday_date
+
+            teaching_cnt = sum(1 for flag in day_map.values() if flag)
+            rest_cnt = len(day_map) - teaching_cnt
+            weeks.append(
+                CalendarWeek(
+                    week=week_num,
+                    start_date=sorted_dates[0],
+                    end_date=sorted_dates[-1],
+                    monday_date=monday_date,
+                    teaching_days=teaching_cnt,
+                    rest_days=rest_cnt,
+                )
+            )
+
+        sorted_all = sorted(all_dates)
+        return SchoolCalendar(
+            term_code=term_code,
+            term=term_label,
+            term_start_date=term_start_date,
+            first_date=sorted_all[0] if sorted_all else None,
+            last_date=sorted_all[-1] if sorted_all else None,
+            total_weeks=len(weeks),
+            weeks=weeks,
+            special_days=[special_by_date[d] for d in sorted(special_by_date.keys())],
+        )
+
+    def get_school_calendar(
+        self,
+        academic_year: int | None = None,
+        semester: int | None = None,
+    ) -> SchoolCalendar:
+        """Fetch official academic calendar from /new/xlxx/data."""
+        if (academic_year is None) != (semester is None):
+            raise ValueError("academic_year 和 semester 必须同时传入，或者同时省略以查询当前学期校历")
+        self._load_cookies()
+        referer = f"{self.base_url}{self.CALENDAR_PAGE}"
+
+        with self._make_client() as client:
+            cal_html = self._get_text(
+                client,
+                self.CALENDAR_PAGE,
+                referer=f"{self.base_url}{self.WELCOME_PAGE}",
+            )
+            if academic_year is not None and semester is not None:
+                xnxqdm = build_term_code(academic_year, semester)
+            else:
+                soup = BeautifulSoup(cal_html, "html.parser")
+                selected_opt = soup.select_one("select#xnxqdm option[selected]")
+                if selected_opt and selected_opt.get("value"):
+                    xnxqdm = str(selected_opt["value"]).strip()
+                else:
+                    inf_year, inf_sem = infer_term_for_date()
+                    xnxqdm = build_term_code(inf_year, inf_sem)
+
+            payload = self._post_json(
+                client,
+                self.CALENDAR_DATA,
+                data={"xnxqdm": xnxqdm},
+                referer=referer,
+            )
+
+        self._touch_session_verified()
+        months_data = payload.get("data") if isinstance(payload, dict) else []
+        if not isinstance(months_data, list):
+            months_data = []
+        return self._parse_calendar_matrix(xnxqdm, months_data)
+
+    @staticmethod
+    def _parse_study_requirements(record: dict[str, Any]) -> list[GraduationRequirement]:
+        requirements: list[GraduationRequirement] = []
+        for idx in range(1, 16):
+            desc = html_lib.unescape(str(record.get(f"tjmc{idx}") or "")).strip()
+            if not desc:
+                continue
+            try:
+                required = float(record.get(f"yqxf{idx}"))
+            except (TypeError, ValueError):
+                required = 0.0
+            try:
+                earned = float(record.get(f"tjz{idx}"))
+            except (TypeError, ValueError):
+                earned = 0.0
+            remaining = round(max(0.0, required - earned), 2)
+            requirements.append(
+                GraduationRequirement(
+                    index=idx,
+                    description=desc,
+                    required_credits=round(required, 2),
+                    earned_credits=round(earned, 2),
+                    remaining_credits=remaining,
+                    is_met=earned >= required,
+                )
+            )
+        return requirements
+
+    def get_graduation_progress(self) -> GraduationProgress:
+        """Fetch training plan requirements, credit category totals, and per-course completion status."""
+        self._load_cookies()
+
+        with self._make_client() as client:
+            # 1. Fetch official graduation rule progress from /new/desktop/xsxxqk
+            self._get_text(
+                client,
+                self.DESKTOP_PAGE,
+                referer=f"{self.base_url}{self.WELCOME_PAGE}",
+            )
+            progress_payload = self._post_json(
+                client,
+                self.DESKTOP_STUDY_PROGRESS,
+                data={},
+                referer=f"{self.base_url}{self.DESKTOP_PAGE}",
+            )
+
+            records = progress_payload if isinstance(progress_payload, list) else (
+                progress_payload.get("data") or progress_payload.get("rows") or []
+                if isinstance(progress_payload, dict)
+                else []
+            )
+            primary_record: dict[str, Any] = (
+                records[0] if records and isinstance(records[0], dict) else {}
+            )
+
+            plan_id = str(primary_record.get("jxjhdm") or "").strip()
+            plan_type = html_lib.unescape(str(primary_record.get("jhlxmc") or "培养方案")).strip()
+            major = html_lib.unescape(str(primary_record.get("syzymc") or "")).strip()
+            updated_at = str(primary_record.get("cjsj") or "").strip()
+            requirements = self._parse_study_requirements(primary_record) if primary_record else []
+
+            # Fallback: look up primary training plan from /new/student/xsjxjh/xsjxjhDatas
+            if not plan_id:
+                self._get_text(
+                    client,
+                    self.PLAN_PAGE,
+                    referer=f"{self.base_url}{self.WELCOME_PAGE}",
+                )
+                plan_list = self._post_json(
+                    client,
+                    self.PLAN_LIST_DATA,
+                    data={"page": "1", "rows": "20"},
+                    referer=f"{self.base_url}{self.PLAN_PAGE}",
+                )
+                plan_rows = [
+                    r for r in (plan_list.get("rows") or []) if isinstance(r, dict)
+                ]
+                chosen = next(
+                    (r for r in plan_rows if str(r.get("jhlxdm") or "") == "01" or "培养方案" in str(r.get("jhlxmc") or "")),
+                    plan_rows[0] if plan_rows else None,
+                )
+                if chosen:
+                    plan_id = str(chosen.get("jxjhdm") or "").strip()
+                    plan_type = html_lib.unescape(str(chosen.get("jhlxmc") or plan_type)).strip()
+                    major = major or html_lib.unescape(str(chosen.get("sydx") or "")).strip()
+
+            if not plan_id:
+                raise WyuJwxtError("未能在教务系统中找到当前学生的培养方案（jxjhdm）。")
+
+            # 2. Fetch credit category totals and per-course audit records
+            audit_referer = f"{self.base_url}{self.PLAN_AUDIT_PAGE}?jxjhdm={plan_id}"
+            self._get_text(
+                client,
+                self.PLAN_AUDIT_PAGE,
+                params={"jxjhdm": plan_id},
+                referer=f"{self.base_url}{self.PLAN_PAGE}",
+            )
+
+            xf_payload = self._post_json(
+                client,
+                self.PLAN_CREDITS_DATA,
+                data={"jxjhdm": plan_id, "jhfxdm": ""},
+                referer=audit_referer,
+            )
+            categories = [
+                CreditCategorySummary.from_raw(row)
+                for row in (xf_payload.get("rows") or [])
+                if isinstance(row, dict)
+            ]
+
+            courses: list[PlanCourseStatus] = []
+            page = 1
+            page_size = _GRADES_PAGE_SIZE
+            while True:
+                cj_payload = self._post_json(
+                    client,
+                    self.PLAN_COURSES_DATA,
+                    data={
+                        "jxjhdm": plan_id,
+                        "page": str(page),
+                        "rows": str(page_size),
+                    },
+                    referer=audit_referer,
+                )
+                rows = cj_payload.get("rows") or []
+                courses.extend(
+                    PlanCourseStatus.from_raw(row)
+                    for row in rows
+                    if isinstance(row, dict)
+                )
+                total = int(cj_payload.get("total") or 0)
+                if not rows or page * page_size >= total:
+                    break
+                page += 1
+
+        in_plan_total = round(sum(c.in_plan_credits for c in categories), 2)
+        out_plan_total = round(sum(c.out_of_plan_credits for c in categories), 2)
+        self._touch_session_verified()
+
+        return GraduationProgress(
+            plan_id=plan_id,
+            plan_type=plan_type,
+            major=major,
+            updated_at=updated_at,
+            total_earned_credits=round(in_plan_total + out_plan_total, 2),
+            in_plan_earned_credits=in_plan_total,
+            out_of_plan_earned_credits=out_plan_total,
+            requirements=requirements,
+            credit_categories=categories,
+            courses=courses,
+        )

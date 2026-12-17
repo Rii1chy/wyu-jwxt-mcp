@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from typing import Any
 
@@ -364,3 +365,156 @@ class FitnessScore(BaseModel):
             strength_level=_clean_str(raw, "ytxsorywqzdj"),
             strength_bonus=_to_float(raw.get("ytxsorywqzjf")),
         )
+
+
+def _unescape_clean(raw: dict[str, Any], key: str) -> str:
+    return html.unescape(_clean_str(raw, key))
+
+
+def _is_failing_score(score_str: str) -> bool:
+    """Return True if a course grade string represents a failing grade."""
+    text = score_str.strip()
+    if not text:
+        return False
+    if text in {"不及格", "不通过", "不合格", "缺考", "旷考", "缓考", "取消资格", "作弊", "违纪", "F"}:
+        return True
+    try:
+        return float(text) < 60.0
+    except ValueError:
+        return False
+
+
+class Notice(BaseModel):
+    """Academic system announcement/notice item."""
+
+    notice_id: str = Field(description="公告主键ID（ggtzdm）")
+    title: str = Field(description="公告标题")
+    published_at: str = Field(default="", description="发布时间")
+    summary: str = Field(default="", description="公告摘要")
+    is_pinned: bool = Field(default=False, description="是否置顶")
+    content: str = Field(default="", description="公告正文（仅获取详情时填充）")
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> "Notice":
+        return cls(
+            notice_id=_clean_str(raw, "ggtzdm") or _clean_str(raw, "dm") or _clean_str(raw, "id"),
+            title=_unescape_clean(raw, "bt") or _unescape_clean(raw, "title"),
+            published_at=_clean_str(raw, "cjsj") or _clean_str(raw, "fbsj"),
+            summary=_unescape_clean(raw, "summary"),
+            is_pinned=str(raw.get("istop") or "").strip() == "1",
+        )
+
+
+class CalendarWeek(BaseModel):
+    """A single teaching week in the official school calendar."""
+
+    week: int = Field(description="教学周次（从 1 开始）")
+    start_date: str = Field(description="本周起始日期（YYYY-MM-DD）")
+    end_date: str = Field(description="本周结束日期（YYYY-MM-DD）")
+    monday_date: str = Field(default="", description="本周周一日期（YYYY-MM-DD）")
+    teaching_days: int = Field(default=0, description="本周上课/教学天数")
+    rest_days: int = Field(default=0, description="本周休息/假期天数")
+
+
+class CalendarSpecialDay(BaseModel):
+    """A calendar day carrying an official remark (holiday, exam week, etc.)."""
+
+    date: str = Field(description="日期（YYYY-MM-DD）")
+    week: int | None = Field(default=None, description="所属教学周次")
+    is_teaching_day: bool = Field(default=True, description="是否为教学日（zt == '1'）")
+    remark: str = Field(default="", description="官方校历备注")
+
+
+class SchoolCalendar(BaseModel):
+    """Parsed official Wuyi University academic calendar for a semester."""
+
+    term_code: str = Field(description="学年学期代码，如 202601")
+    term: str = Field(description="学年学期名称，如 2026-2027-1")
+    term_start_date: str | None = Field(default=None, description="第 1 周周一日期（YYYY-MM-DD）")
+    first_date: str | None = Field(default=None, description="校历首个日期（YYYY-MM-DD）")
+    last_date: str | None = Field(default=None, description="校历最后日期（YYYY-MM-DD）")
+    total_weeks: int = Field(default=0, description="教学总周数")
+    weeks: list[CalendarWeek] = Field(default_factory=list, description="各教学周起止日期列表")
+    special_days: list[CalendarSpecialDay] = Field(default_factory=list, description="带官方备注的特殊日期列表")
+
+
+class GraduationRequirement(BaseModel):
+    """An official graduation credit requirement rule from /new/desktop/xsxxqk."""
+
+    index: int = Field(description="规则序号")
+    description: str = Field(description="毕业学分要求说明")
+    required_credits: float = Field(description="要求学分")
+    earned_credits: float = Field(description="已修学分")
+    remaining_credits: float = Field(description="还差学分（已达标为 0）")
+    is_met: bool = Field(description="是否已达标")
+
+
+class CreditCategorySummary(BaseModel):
+    """Earned credit summary grouped by course category and nature."""
+
+    category: str = Field(description="课程大类，如 公共课 / 学科基础课 / 专业选修课")
+    nature: str = Field(description="修读方式，如 必修 / 限选 / 任选")
+    in_plan_credits: float = Field(default=0.0, description="计划内已修学分")
+    out_of_plan_credits: float = Field(default=0.0, description="计划外已修学分")
+    total_earned_credits: float = Field(default=0.0, description="该类已修总学分")
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> "CreditCategorySummary":
+        in_plan = _to_float(raw.get("jhnxf")) or 0.0
+        out_plan = _to_float(raw.get("jhwxf")) or 0.0
+        return cls(
+            category=_unescape_clean(raw, "kcdlmc"),
+            nature=_unescape_clean(raw, "xdfsmc"),
+            in_plan_credits=round(in_plan, 2),
+            out_of_plan_credits=round(out_plan, 2),
+            total_earned_credits=round(in_plan + out_plan, 2),
+        )
+
+
+class PlanCourseStatus(BaseModel):
+    """Course completion status from the student's training plan vs grade record."""
+
+    course_code: str = Field(default="", description="课程编号")
+    course_name: str = Field(description="课程名称")
+    credit: float | None = Field(default=None, description="计划学分")
+    suggested_term: str = Field(default="", description="建议修读学期")
+    category: str = Field(default="", description="课程大类")
+    nature: str = Field(default="", description="修读方式（必修/限选/任选等）")
+    score: str = Field(default="", description="已取得成绩（未修为空）")
+    status: str = Field(description="修读状态：passed（已通过）/ failed（未通过）/ unstudied（未修）")
+
+    @classmethod
+    def from_raw(cls, raw: dict[str, Any]) -> "PlanCourseStatus":
+        score = _clean_str(raw, "djcj") or _clean_str(raw, "zcj")
+        has_grade = bool(_clean_str(raw, "cjdm") or score)
+        if not has_grade:
+            status = "unstudied"
+        elif _is_failing_score(score):
+            status = "failed"
+        else:
+            status = "passed"
+        return cls(
+            course_code=_clean_str(raw, "jkcbh") or _clean_str(raw, "ckcbh"),
+            course_name=_unescape_clean(raw, "jkcmc") or _unescape_clean(raw, "ckcmc"),
+            credit=_to_float(raw.get("jxf")) if raw.get("jxf") not in (None, "") else _to_float(raw.get("cxf")),
+            suggested_term=_clean_str(raw, "jxnxqmc") or _clean_str(raw, "cxnxqmc"),
+            category=_unescape_clean(raw, "jkcdlmc") or _unescape_clean(raw, "ckcdlmc"),
+            nature=_unescape_clean(raw, "jxdfsmc") or _unescape_clean(raw, "cxdfsmc"),
+            score=score,
+            status=status,
+        )
+
+
+class GraduationProgress(BaseModel):
+    """Comprehensive training plan and graduation credit audit summary."""
+
+    plan_id: str = Field(description="培养方案代码（jxjhdm）")
+    plan_type: str = Field(default="培养方案", description="计划类型")
+    major: str = Field(default="", description="适用专业")
+    updated_at: str = Field(default="", description="教务系统统计更新时间")
+    total_earned_credits: float = Field(default=0.0, description="已修总学分（计划内+计划外）")
+    in_plan_earned_credits: float = Field(default=0.0, description="计划内已修学分")
+    out_of_plan_earned_credits: float = Field(default=0.0, description="计划外已修学分")
+    requirements: list[GraduationRequirement] = Field(default_factory=list, description="官方毕业学分达标条件检查列表")
+    credit_categories: list[CreditCategorySummary] = Field(default_factory=list, description="按课程大类统计的已修学分")
+    courses: list[PlanCourseStatus] = Field(default_factory=list, description="培养方案课程修读对照列表")
